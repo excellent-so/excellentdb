@@ -1,0 +1,6 @@
+data/
+target/
+*.parquet
+r2-sim/node_modules/
+r2-sim/.wrangler/
+__pycache__/

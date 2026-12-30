@@ -1,0 +1,60 @@
+{"type": "B", "q": "what did the agent do to fix auth-gateway compaction frame closing ERR_AUTH_0192_132 Observed stream error guard", "rel": ["synth-0192"], "split": "tune", "qid": 0}
+{"type": "A", "q": "I will inspect `src/observability/scheduler_15.go` around `observability_scheduler_record_168` and check existing tests", "rel": ["synth-0168"], "split": "tune", "qid": 1}
+{"type": "A", "q": "I will inspect `src/storage/resolver_16.rs` around `storage_parser_state_084` and check existing tests", "rel": ["synth-0084"], "split": "tune", "qid": 2}
+{"type": "B", "q": "what did the agent do to fix kv-engine storage buffer bucket queue unbounded regressing behavior validate", "rel": ["synth-0148"], "split": "tune", "qid": 3}
+{"type": "B", "q": "what did the agent do to fix cli-runner behavior tooling tooling_decoder_probe_078 header worker journal ceiling ERR_TOOLING_0078_306", "rel": ["synth-0078"], "split": "heldout", "qid": 4}
+{"type": "B", "q": "what did the agent do to fix lakehouse-io storage flush ERR_STORAGE_0017_260 batch enabled regressing state buffer", "rel": ["synth-0017"], "split": "tune", "qid": 5}
+{"type": "B", "q": "what did the agent do to fix schema-registry handles behavior registry digest regressing planner limit error", "rel": ["synth-0119"], "split": "tune", "qid": 6}
+{"type": "B", "q": "what did the agent do to fix kv-engine Expected cursor stream engine returns throughput handles flush", "rel": ["synth-0164"], "split": "tune", "qid": 7}
+{"type": "A", "q": "I will inspect `src/ml/encoder_15.py` around `ml_handshake_queue_117` and check existing tests", "rel": ["synth-0117"], "split": "heldout", "qid": 8}
+{"type": "B", "q": "what did the agent do to fix diff-viewer evictor boundary Expected behavior code codepoint bucket without", "rel": ["synth-0154"], "split": "tune", "qid": 9}
+{"type": "A", "q": "I will inspect `src/ui/handshake_1.ts` around `ui_serializer_shard_154` and check existing tests", "rel": ["synth-0154"], "split": "tune", "qid": 10}
+{"type": "B", "q": "what did the agent do to fix lakehouse-io storage_encoder_handle_001 error acme multi regressing Observed entries behavior", "rel": ["synth-0001"], "split": "tune", "qid": 11}
+{"type": "B", "q": "what did the agent do to fix pack-archive planner cursor timeout without inner storm ERR_COMPRESSION_0060_498 error", "rel": ["synth-0060"], "split": "tune", "qid": 12}
+{"type": "B", "q": "what did the agent do to fix schema-registry indexing limit guard memory during handles table cursor", "rel": ["synth-0007"], "split": "tune", "qid": 13}
+{"type": "A", "q": "I will inspect `src/search/dispatcher_5.rs` around `search_snapshot_range_175` and check existing tests", "rel": ["synth-0175"], "split": "tune", "qid": 14}
+{"type": "B", "q": "what did the agent do to fix pack-archive throughput code regressing read handshake_4 segment ERR_COMPRESSION_0140_348 behavior", "rel": ["synth-0140"], "split": "heldout", "qid": 15}
+{"type": "A", "q": "I will inspect `src/search/snapshot_14.rs` around `search_checkpoint_bucket_031` and check existing tests", "rel": ["synth-0031"], "split": "tune", "qid": 16}
+{"type": "A", "q": "I will inspect `src/tooling/decoder_3.rs` around `tooling_resolver_cursor_105` and check existing tests", "rel": ["synth-0105"], "split": "tune", "qid": 17}
+{"type": "B", "q": "what did the agent do to fix tensor-graph handles mismatch segment enabled ring regressing error buffer", "rel": ["synth-0117"], "split": "heldout", "qid": 18}
+{"type": "B", "q": "what did the agent do to fix cli-runner enabled Expected precedence without scheduler_6 throughput retry error", "rel": ["synth-0142"], "split": "heldout", "qid": 19}
+{"type": "B", "q": "what did the agent do to fix pack-archive code without enabled length join Expected transfer chunked", "rel": ["synth-0092"], "split": "tune", "qid": 20}
+{"type": "A", "q": "I will inspect `src/compression/planner_9.rs` around `compression_journal_probe_060` and check existing tests", "rel": ["synth-0060"], "split": "tune", "qid": 21}
+{"type": "A", "q": "I will inspect `src/metadata/planner_0.py` around `metadata_serializer_header_119` and check existing tests", "rel": ["synth-0119"], "split": "tune", "qid": 22}
+{"type": "A", "q": "I will inspect `src/storage/encoder_11.rs` around `storage_iterator_block_164` and check existing tests", "rel": ["synth-0164"], "split": "tune", "qid": 23}
+{"type": "B", "q": "what did the agent do to fix pack-archive throughput Observed queue behavior compression_decoder_worker_108 scheduler_6 handle archive", "rel": ["synth-0108"], "split": "tune", "qid": 24}
+{"type": "B", "q": "what did the agent do to fix http-router router offset http acme ERR_NET_0157_231 reject lock enabled", "rel": ["synth-0157"], "split": "tune", "qid": 25}
+{"type": "A", "q": "I will inspect `src/storage/cache_12.rs` around `storage_iterator_guard_148` and check existing tests", "rel": ["synth-0148"], "split": "tune", "qid": 26}
+{"type": "A", "q": "I will inspect `src/net/journal_10.rs` around `net_compactor_footer_061` and check existing tests", "rel": ["synth-0061"], "split": "tune", "qid": 27}
+{"type": "A", "q": "I will inspect `src/ui/balancer_0.ts` around `ui_balancer_record_170` and check existing tests", "rel": ["synth-0170"], "split": "heldout", "qid": 28}
+{"type": "B", "q": "what did the agent do to fix query-planner continuation varint without sql_cache_frame_162 boundary behavior ERR_SQL_0162_380 exceeding", "rel": ["synth-0162"], "split": "tune", "qid": 29}
+{"type": "B", "q": "what did the agent do to fix diff-viewer trailing Expected enabled handles viewer frame ERR_UI_0106_433 budget", "rel": ["synth-0106"], "split": "tune", "qid": 30}
+{"type": "B", "q": "what did the agent do to fix doc-indexer queue error indexer without codepoint Expected code budget", "rel": ["synth-0031"], "split": "tune", "qid": 31}
+{"type": "A", "q": "I will inspect `src/search/serializer_4.rs` around `search_checkpoint_token_191` and check existing tests", "rel": ["synth-0191"], "split": "tune", "qid": 32}
+{"type": "A", "q": "I will inspect `src/compression/scheduler_6.rs` around `compression_decoder_worker_108` and check existing tests", "rel": ["synth-0108"], "split": "tune", "qid": 33}
+{"type": "B", "q": "what did the agent do to fix diff-viewer preserve equivalence viewer balancer_0 ui_balancer_record_170 Observed regressing behavior", "rel": ["synth-0170"], "split": "heldout", "qid": 34}
+{"type": "B", "q": "what did the agent do to fix metrics-rollup segment draining ERR_OBSERVABILITY_0168_624 snapshot code metrics acquire token", "rel": ["synth-0168"], "split": "tune", "qid": 35}
+{"type": "A", "q": "I will inspect `src/tooling/scheduler_6.py` around `tooling_pool_cursor_142` and check existing tests", "rel": ["synth-0142"], "split": "heldout", "qid": 36}
+{"type": "A", "q": "I will inspect `src/auth/journal_5.py` around `auth_manifest_stream_192` and check existing tests", "rel": ["synth-0192"], "split": "tune", "qid": 37}
+{"type": "B", "q": "what did the agent do to fix doc-indexer throughput behavior ERR_SEARCH_0191_539 concurrent offset using flush reload", "rel": ["synth-0191"], "split": "tune", "qid": 38}
+{"type": "B", "q": "what did the agent do to fix doc-indexer dispatcher search_snapshot_range_175 regressing indexer acme throughput enabled window", "rel": ["synth-0175"], "split": "tune", "qid": 39}
+{"type": "A", "q": "I will inspect `src/storage/pool_0.rs` around `storage_resolver_worker_017` and check existing tests", "rel": ["synth-0017"], "split": "tune", "qid": 40}
+{"type": "A", "q": "I will inspect `src/search/snapshot_8.rs` around `search_journal_offset_127` and check existing tests", "rel": ["synth-0127"], "split": "heldout", "qid": 41}
+{"type": "A", "q": "I will inspect `src/compression/handshake_4.rs` around `compression_handshake_frame_140` and check existing tests", "rel": ["synth-0140"], "split": "heldout", "qid": 42}
+{"type": "B", "q": "what did the agent do to fix edge-proxy metric planner without planner_11 handles ERR_NET_0147_568 during throughput", "rel": ["synth-0147"], "split": "heldout", "qid": 43}
+{"type": "B", "q": "what did the agent do to fix build-cache enabled error entry tooling_resolver_cursor_105 expired tick decoder Expected", "rel": ["synth-0105"], "split": "tune", "qid": 44}
+{"type": "A", "q": "I will inspect `src/metadata/balancer_7.py` around `metadata_manifest_header_007` and check existing tests", "rel": ["synth-0007"], "split": "tune", "qid": 45}
+{"type": "B", "q": "what did the agent do to fix doc-indexer checksum token flush error code table frame snapshot_8", "rel": ["synth-0127"], "split": "heldout", "qid": 46}
+{"type": "A", "q": "I will inspect `src/compression/handshake_7.rs` around `compression_snapshot_token_092` and check existing tests", "rel": ["synth-0092"], "split": "tune", "qid": 47}
+{"type": "A", "q": "I will inspect `src/ui/journal_4.ts` around `ui_iterator_queue_106` and check existing tests", "rel": ["synth-0106"], "split": "tune", "qid": 48}
+{"type": "B", "q": "what did the agent do to fix kv-engine window expired tick monotonic slice storage_parser_state_084 block handles", "rel": ["synth-0084"], "split": "tune", "qid": 49}
+{"type": "B", "q": "what did the agent do to fix schema-registry queue Observed code error snapshot registry read buffer", "rel": ["synth-0087"], "split": "tune", "qid": 50}
+{"type": "A", "q": "I will inspect `src/metadata/verifier_2.py` around `metadata_scheduler_block_087` and check existing tests", "rel": ["synth-0087"], "split": "tune", "qid": 51}
+{"type": "A", "q": "I will inspect `src/net/planner_11.rs` around `net_manifest_flush_147` and check existing tests", "rel": ["synth-0147"], "split": "heldout", "qid": 52}
+{"type": "A", "q": "I will inspect `src/tooling/journal_10.py` around `tooling_decoder_probe_078` and check existing tests", "rel": ["synth-0078"], "split": "heldout", "qid": 53}
+{"type": "B", "q": "what did the agent do to fix http-router throughput code error bytes Observed handles trailing net_compactor_footer_061", "rel": ["synth-0061"], "split": "tune", "qid": 54}
+{"type": "A", "q": "I will inspect `src/net/encoder_4.rs` around `net_journal_frame_157` and check existing tests", "rel": ["synth-0157"], "split": "tune", "qid": 55}
+{"type": "B", "q": "what did the agent do to fix tensor-graph ml_manifest_guard_053 shard Expected checkpoint checkpoint_2 graph behavior hash", "rel": ["synth-0053"], "split": "heldout", "qid": 56}
+{"type": "A", "q": "I will inspect `src/sql/snapshot_9.rs` around `sql_cache_frame_162` and check existing tests", "rel": ["synth-0162"], "split": "tune", "qid": 57}
+{"type": "A", "q": "I will inspect `src/storage/encoder_1.rs` around `storage_encoder_handle_001` and check existing tests", "rel": ["synth-0001"], "split": "tune", "qid": 58}
+{"type": "A", "q": "I will inspect `src/ml/checkpoint_2.py` around `ml_manifest_guard_053` and check existing tests", "rel": ["synth-0053"], "split": "heldout", "qid": 59}

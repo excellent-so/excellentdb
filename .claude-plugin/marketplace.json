@@ -1,0 +1,12 @@
+{
+  "name": "excellentdb",
+  "description": "ExcellentDB for Claude Code and Codex.",
+  "owner": { "name": "Excellent Software", "url": "https://www.excellent.so" },
+  "plugins": [
+    {
+      "name": "excellentdb",
+      "source": "./",
+      "description": "Save agent session logs to a store on your computer, and search them later by words or meaning."
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+ExcellentDB
+Copyright 2026 Excellent Software, LLC
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+This product bundles the zstd compression library (via the zstd-sys crate), Copyright Meta Platforms, Inc., under the BSD-3-Clause licence.
+The benchmark traces are not distributed with this software. The queries in queries.jsonl are made from short excerpts of
+nvidia/Open-SWE-Traces (https://huggingface.co/datasets/nvidia/Open-SWE-Traces) by NVIDIA, licensed CC-BY-4.0
+(https://creativecommons.org/licenses/by/4.0/); the excerpts were shortened and turned into search queries.
+The traces in sample/ are synthetic.

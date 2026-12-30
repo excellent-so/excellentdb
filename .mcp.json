@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "excellentdb": { "type": "stdio", "command": "npx", "args": ["-y", "excellentdb", "mcp"] }
+  }
+}

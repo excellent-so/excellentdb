@@ -1,0 +1,11 @@
+{
+  "name": "excellentdb",
+  "version": "0.1.0",
+  "displayName": "ExcellentDB",
+  "description": "Save agent session logs to a store on your computer, and search them later by words or meaning.",
+  "author": { "name": "Excellent Software", "url": "https://www.excellent.so" },
+  "homepage": "https://github.com/excellent-so/excellentdb",
+  "repository": "https://github.com/excellent-so/excellentdb",
+  "license": "Apache-2.0",
+  "keywords": ["logs", "traces", "agent-logs", "search", "database", "mcp"]
+}

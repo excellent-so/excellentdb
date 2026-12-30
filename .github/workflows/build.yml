@@ -1,0 +1,50 @@
+# Tests every change. On a version tag it also builds the npm packages and keeps them as an artifact; it never publishes.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  program:
+    strategy:
+      matrix:
+        include:
+          - { platform: darwin-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { platform: darwin-x64, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { platform: linux-x64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { platform: win32-x64, os: windows-2025, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: cargo +stable test --locked --target ${{ matrix.target }}
+      - run: cargo +stable build --release --locked --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            target/${{ matrix.target }}/release/excellentdb
+            target/${{ matrix.target }}/release/excellentdb.exe
+          if-no-files-found: error
+  npm:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: program
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v8
+        with: { path: programs }
+      - run: |
+          node npm/pack.mjs dist darwin-arm64=programs/darwin-arm64/excellentdb darwin-x64=programs/darwin-x64/excellentdb \
+            linux-arm64=programs/linux-arm64/excellentdb linux-x64=programs/linux-x64/excellentdb win32-x64=programs/win32-x64/excellentdb.exe
+      - uses: actions/upload-artifact@v7
+        with: { name: npm-packages, path: "dist/*.tgz" }
