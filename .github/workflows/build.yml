@@ -11,6 +11,7 @@ permissions:
 jobs:
   program:
     strategy:
+      fail-fast: false # one platform's failure must not hide the others'
       matrix:
         include:
           - { platform: darwin-arm64, os: macos-15, target: aarch64-apple-darwin }
@@ -24,7 +25,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-      - run: cargo +stable test --locked --target ${{ matrix.target }}
+      - run: cargo +stable test --no-fail-fast --locked --target ${{ matrix.target }}
       - run: cargo +stable build --release --locked --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:

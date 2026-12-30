@@ -114,7 +114,7 @@ const MAX_REFILL_BATCH_REQS: usize = 32;
 /// Number of shard `meta.bin` objects fetched per `read_batch` in Pass 1.
 const META_BATCH_SHARDS: usize = 16;
 
-/// Measure current process peak resident set size (RSS) in bytes via `getrusage(RUSAGE_SELF)`.
+/// This process's peak resident memory in bytes: `getrusage` on Unix, the peak working set on Windows, 0 elsewhere.
 pub fn peak_rss_bytes() -> u64 {
     #[cfg(unix)]
     {
@@ -148,7 +148,38 @@ pub fn peak_rss_bytes() -> u64 {
             (ru.ru_maxrss as u64).saturating_mul(1024)
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // PROCESS_MEMORY_COUNTERS (psapi.h); the K32 name is exported by kernel32, so nothing extra is linked.
+        #[repr(C)]
+        struct Counters {
+            cb: u32,
+            _page_faults: u32,
+            peak_working_set: usize,
+            _rest: [usize; 7],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                counters: *mut Counters,
+                cb: u32,
+            ) -> i32;
+        }
+        let cb = core::mem::size_of::<Counters>() as u32;
+        let mut c = Counters {
+            cb,
+            _page_faults: 0,
+            peak_working_set: 0,
+            _rest: [0; 7],
+        };
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, cb) } == 0 {
+            return 0;
+        }
+        c.peak_working_set as u64
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         0
     }
