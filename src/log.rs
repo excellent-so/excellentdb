@@ -421,11 +421,13 @@ impl LogStore {
 
     fn write_entry_line(&mut self, e: &LogEntry, offset: u64) -> Result<()> {
         let name = entries_name(number(&self.state.pending)?);
-        let mut f = private(OpenOptions::new().create(true).append(true)).open(self.root.join(&name))?;
-        // A torn line from a crash would swallow this one: cut back to what was read.
+        let path = self.root.join(&name);
+        let mut f = private(OpenOptions::new().create(true).append(true)).open(&path)?;
+        // A torn line from a crash would swallow this one: cut back to what was read. Through its own handle, because
+        // Windows refuses to shorten a file that was opened only for appending.
         let known = self.read.get(&name).copied().unwrap_or(0);
         if f.metadata()?.len() != known {
-            f.set_len(known)?;
+            OpenOptions::new().write(true).open(&path)?.set_len(known)?;
         }
         let mut line = json!([e.id, e.session, e.project, e.seq, e.at_ms, e.turns, offset]).to_string();
         line.push('\n');
@@ -435,7 +437,8 @@ impl LogStore {
     }
 
     fn sync_pending(&self) -> Result<()> {
-        if let Ok(f) = File::open(self.root.join(&self.state.pending)) {
+        // Opened for writing: Windows refuses to flush a file that was opened only for reading.
+        if let Ok(f) = OpenOptions::new().write(true).open(self.root.join(&self.state.pending)) {
             f.sync_data()?;
         }
         Ok(())

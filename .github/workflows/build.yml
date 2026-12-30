@@ -49,3 +49,17 @@ jobs:
             linux-arm64=programs/linux-arm64/excellentdb linux-x64=programs/linux-x64/excellentdb win32-x64=programs/win32-x64/excellentdb.exe
       - uses: actions/upload-artifact@v7
         with: { name: npm-packages, path: "dist/*.tgz" }
+  install:
+    needs: npm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-24.04-arm, ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v8
+        with: { name: npm-packages, path: dist }
+      - run: node npm/smoke.mjs dist
