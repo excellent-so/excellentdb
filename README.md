@@ -6,25 +6,21 @@ or model, and works as a command line tool, a Rust library, or an MCP server you
 
 ## Give your agents a log
 
-The npm package and `npx -y excellentdb setup` come with the npm release, so for now build the command from source
-with Rust 1.89 or later:
-
 ```bash
-cargo install --git https://github.com/excellent-so/excellentdb
-excellentdb setup
+npx -y excellentdb setup
 ```
 
-Cargo puts the command in `~/.cargo/bin`, so that folder has to be on your PATH. `setup` connects Claude Code and
-Codex, then offers to import the sessions they already have. It asks before every change.
+It connects Claude Code and Codex, then offers to import the sessions they already have. It asks before every change.
+You need Node 18 or later, on a Mac, Linux (x64 or ARM) or Windows (x64).
 
 To connect an agent yourself:
 
 ```bash
-claude mcp add --scope user excellentdb -- excellentdb mcp
-codex mcp add excellentdb -- excellentdb mcp
+claude mcp add --scope user excellentdb -- npx -y excellentdb mcp
+codex mcp add excellentdb -- npx -y excellentdb mcp
 ```
 
-For any other MCP client, the command is `excellentdb mcp`, over stdio. Logs go in `~/.excellentdb`; use
+For any other MCP client, the command is `npx -y excellentdb mcp`, over stdio. Logs go in `~/.excellentdb`; use
 `--store DIR` or `EXCELLENTDB_STORE` for another folder. Several agents can share one store at the same time.
 
 | Tool | What it does |
@@ -38,7 +34,27 @@ For any other MCP client, the command is `excellentdb mcp`, over stdio. Logs go 
 
 ### As a plugin
 
-The plugin starts the server with `npx`, so it will work once the npm release is out.
+The plugin connects the server and adds a skill that tells the agent what is worth saving. Use it in place of `setup`.
+In Claude Code:
+
+```
+/plugin install excellentdb --marketplace excellent-so/excellentdb
+```
+
+In Codex:
+
+```bash
+codex plugin marketplace add excellent-so/excellentdb
+codex plugin add excellentdb@excellentdb
+```
+
+## Install the command
+
+```bash
+npm install -g excellentdb
+```
+
+Or build it with Rust 1.89 or later: `cargo install --git https://github.com/excellent-so/excellentdb`
 
 ## Bring in the logs you already have
 
