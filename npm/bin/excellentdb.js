@@ -5,11 +5,13 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 
 const platform = `${process.platform}-${process.arch}`;
+// npm refuses the plain name for Windows, so that package is under our scope
+const name = `${process.platform === "win32" ? "@excellent-so/" : ""}excellentdb-${platform}`;
 const file = process.platform === "win32" ? "excellentdb.exe" : "excellentdb";
 
 let program;
 try {
-  program = createRequire(import.meta.url).resolve(`excellentdb-${platform}/${file}`);
+  program = createRequire(import.meta.url).resolve(`${name}/${file}`);
 } catch {
   console.error(
     `excellentdb: there's no build for ${platform} here. If npm skips optional dependencies, install again without ` +

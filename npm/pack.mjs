@@ -20,8 +20,8 @@ const legal = (dir, files) => files.forEach((f) => copyFileSync(join(root, f), j
 const dirs = [];
 for (const build of builds) {
   const [platform, program] = build.split(/=(.*)/s);
-  const name = `excellentdb-${platform}`;
-  if (!main.optionalDependencies[name]) throw new Error(`${name} isn't in optionalDependencies`);
+  const name = Object.keys(main.optionalDependencies).find((n) => n.replace(/^@.+\//, "") === `excellentdb-${platform}`);
+  if (!name) throw new Error(`excellentdb-${platform} isn't in optionalDependencies`);
   const [os, cpu] = platform.split("-");
   const file = os === "win32" ? "excellentdb.exe" : "excellentdb";
   const dir = join(resolve(out), name);

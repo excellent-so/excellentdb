@@ -12,7 +12,7 @@
     "excellentdb-darwin-x64": "0.1.0",
     "excellentdb-linux-arm64": "0.1.0",
     "excellentdb-linux-x64": "0.1.0",
-    "excellentdb-win32-x64": "0.1.0"
+    "@excellent-so/excellentdb-win32-x64": "0.1.0"
   },
   "keywords": ["mcp", "logs", "agent-logs", "traces", "database", "search", "claude-code", "codex"],
   "homepage": "https://github.com/excellent-so/excellentdb",

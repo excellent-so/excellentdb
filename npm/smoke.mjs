@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const dist = resolve(process.argv[2]);
-const { version } = JSON.parse(readFileSync(new URL("package.json", import.meta.url), "utf8"));
-const tgz = (name) => join(dist, `${name}-${version}.tgz`);
+const { version, optionalDependencies } = JSON.parse(readFileSync(new URL("package.json", import.meta.url), "utf8"));
+const tgz = (name) => join(dist, `${name.replace("@", "").replace("/", "-")}-${version}.tgz`); // as npm pack names it
+const program = Object.keys(optionalDependencies).find((n) => n.endsWith(`excellentdb-${process.platform}-${process.arch}`));
 const dir = mkdtempSync(join(tmpdir(), "excellentdb-smoke-"));
 const shell = process.platform === "win32"; // npm and npx are .cmd files there
 const run = (cmd, args, input = "") => execFileSync(cmd, args, { cwd: dir, input, encoding: "utf8", shell });
@@ -25,7 +26,7 @@ function mcp(...calls) {
 
 try {
   writeFileSync(join(dir, "package.json"), "{}");
-  run("npm", ["install", "--no-audit", "--no-fund", tgz(`excellentdb-${process.platform}-${process.arch}`), tgz("excellentdb")]);
+  run("npm", ["install", "--no-audit", "--no-fund", tgz(program), tgz("excellentdb")]);
   assert.match(run("npx", ["--no-install", "excellentdb", "--version"]), new RegExp(version.replaceAll(".", "\\.")));
   const turns = [{ role: "user", text: "deploy the pangolin service" }];
   const [, found] = mcp(call(1, "log_append", { session: "a", project: "alpha", turns }), call(2, "log_search", { query: "pangolin" }));
