@@ -96,7 +96,7 @@ impl State {
     fn from_json(v: &Value) -> Result<Self> {
         let bad = || Error::Format("state.json is not a readable excellentdb log state".into());
         if v["format"] != FORMAT || v["version"].as_u64() != Some(VERSION) {
-            return Err(Error::Format("not a excellentdb log, or a newer version of one".into()));
+            return Err(Error::Format("not an ExcellentDB log, or a newer version of one".into()));
         }
         Ok(Self {
             next: v["next"].as_u64().ok_or_else(bad)?,
@@ -148,9 +148,10 @@ impl LogStore {
             let foreign = fs::read_dir(&root)?
                 .filter_map(|e| e.ok())
                 .any(|e| e.file_name() != LOCK_FILE && !e.file_name().to_string_lossy().ends_with(".tmp"));
-            if foreign {
+            // Another program may have made the log since the first look; its state file comes before its other files.
+            if foreign && !root.join(STATE_FILE).exists() {
                 return Err(Error::InvalidInput(format!(
-                    "{} has files in it and is not a excellentdb log; choose an empty directory",
+                    "{} has files in it and is not an ExcellentDB log; choose an empty directory",
                     root.display()
                 )));
             }

@@ -255,6 +255,23 @@ fn import_reads_agent_folders_and_names_projects() {
     fs::remove_dir_all(&d).unwrap();
 }
 
+#[test]
+fn a_new_log_can_be_opened_by_several_at_once() {
+    for round in 0..100 {
+        let d = dir(&format!("first-{round}"));
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    LogStore::open(&d).unwrap();
+                });
+            }
+        });
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 /// Agents each start their own server on one log, so several programs write and search it at once.
 #[test]
 fn programs_share_a_log_at_the_same_time() {
