@@ -1,6 +1,6 @@
 {
   "name": "excellentdb",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "ExcellentDB",
   "description": "Save agent session logs to a store on your computer, and search them later by words or meaning.",
   "author": { "name": "Excellent Software", "url": "https://www.excellent.so" },

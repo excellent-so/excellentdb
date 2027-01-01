@@ -4,12 +4,12 @@
   "title": "ExcellentDB",
   "description": "A small database on your computer where agents save their logs and search them.",
   "repository": { "url": "https://github.com/excellent-so/excellentdb", "source": "github" },
-  "version": "0.1.0",
+  "version": "0.1.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "excellentdb",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "transport": { "type": "stdio" },
       "packageArguments": [{ "type": "positional", "value": "mcp" }]
     }
