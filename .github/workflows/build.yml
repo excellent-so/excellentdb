@@ -27,6 +27,15 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
       - run: cargo +stable test --no-fail-fast --locked --target ${{ matrix.target }}
       - run: cargo +stable build --release --locked --target ${{ matrix.target }}
+      - if: runner.os == 'Windows' # a new Windows PC doesn't have the Visual C++ runtime, though this runner does
+        shell: bash
+        run: |
+          if grep -aqi 'vcruntime140' target/${{ matrix.target }}/release/excellentdb.exe; then
+            echo "excellentdb.exe needs the Visual C++ runtime"; exit 1
+          fi
+      - run: node tools/exchange.mjs write target/${{ matrix.target }}/release/excellentdb stores/${{ matrix.platform }}
+      - uses: actions/upload-artifact@v7
+        with: { name: "stores-${{ matrix.platform }}", path: stores, if-no-files-found: error }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.platform }}
@@ -34,6 +43,29 @@ jobs:
             target/${{ matrix.target }}/release/excellentdb
             target/${{ matrix.target }}/release/excellentdb.exe
           if-no-files-found: error
+  # A store made on any platform has to read the same on every other.
+  exchange:
+    needs: program
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: darwin-arm64, os: macos-15 }
+          - { platform: darwin-x64, os: macos-15-intel }
+          - { platform: linux-arm64, os: ubuntu-24.04-arm }
+          - { platform: linux-x64, os: ubuntu-24.04 }
+          - { platform: win32-x64, os: windows-2025 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: "${{ matrix.platform }}", path: program }
+      - uses: actions/download-artifact@v8
+        with: { pattern: stores-*, path: stores, merge-multiple: true }
+      - if: runner.os != 'Windows'
+        run: chmod +x program/excellentdb
+      - shell: bash
+        run: node tools/exchange.mjs read program/excellentdb stores/*
   npm:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: program

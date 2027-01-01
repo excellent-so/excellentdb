@@ -442,13 +442,22 @@ fn path_has_sensitive_component(rel: &Path) -> bool {
     false
 }
 
+/// A file a sync service keeps online only: reading it would download it.
 fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::MetadataExt;
         meta.len() > 0 && meta.blocks() == 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        meta.file_attributes() & (OFFLINE | RECALL_ON_DATA_ACCESS) != 0
+    }
+    // Linux has no such mark, and some of its filesystems report no blocks for small or new files.
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = meta;
         false
@@ -1020,14 +1029,33 @@ fn parse_cursor_jsonl_reader<R: Read>(
     Ok(steps)
 }
 
+/// Why a Cursor database can't be read: Windows and many Linux systems come without the `sqlite3` command.
+const NO_SQLITE3: &str = "sqlite3_not_installed";
+
+/// A read-only SQLite URI for a path. Windows paths need forward slashes and one before the drive: file:///C:/x
+fn sqlite_uri(path: &Path) -> String {
+    let mut p = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        p = p.replace('\\', "/");
+        if p.as_bytes().get(1) == Some(&b':') {
+            p.insert_str(0, "///");
+        }
+    }
+    let p = p.replace('%', "%25").replace('?', "%3f").replace('#', "%23");
+    format!("file:{p}?mode=ro&immutable=1")
+}
+
 fn parse_cursor_sqlite_readonly(path: &Path) -> Result<Vec<(String, Vec<StepOut>)>, String> {
-    let uri = format!("file:{}?mode=ro&immutable=1", path.display());
+    let uri = sqlite_uri(path);
     let tbl_out = Command::new("sqlite3")
         .arg("-readonly")
         .arg(&uri)
         .arg("SELECT name FROM sqlite_master WHERE type='table';")
         .output()
-        .map_err(|e| format!("sqlite3 invoke: {e}"))?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => NO_SQLITE3.to_owned(),
+            _ => format!("sqlite3 invoke: {e}"),
+        })?;
     if !tbl_out.status.success() {
         return Err("sqlite3_failed".to_owned());
     }
@@ -1383,6 +1411,12 @@ fn scan(cfg: Config, mut out: Sink) -> Result<(), String> {
                                     }
                                 }
                             }
+                            Err(why) if why == NO_SQLITE3 => {
+                                if !stats.skip_reasons.contains_key(NO_SQLITE3) {
+                                    eprintln!("Cursor databases skipped: install the sqlite3 command to read them.");
+                                }
+                                stats.skip(NO_SQLITE3);
+                            }
                             Err(_) => {
                                 stats.skip("sqlite_unreadable");
                             }
@@ -1420,6 +1454,13 @@ fn scan(cfg: Config, mut out: Sink) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_uris_hold_any_path() {
+        assert_eq!(sqlite_uri(Path::new("/a b/50%?#.db")), "file:/a b/50%25%3f%23.db?mode=ro&immutable=1");
+        #[cfg(windows)]
+        assert_eq!(sqlite_uri(Path::new(r"C:\Users\me\x.db")), "file:///C:/Users/me/x.db?mode=ro&immutable=1");
+    }
 
     #[test]
     fn test_sensitive_filter() {

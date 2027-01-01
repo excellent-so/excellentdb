@@ -121,7 +121,7 @@ impl StoreKey {
         Self::from_slice_or_hex(&bytes)
     }
 
-    /// Generate a fresh random 32-byte key using OS entropy (`/dev/urandom`).
+    /// Generate a fresh random 32-byte key from the operating system's random source.
     pub fn generate() -> Result<Self> {
         let mut buf = [0u8; SEAL_KEY_LEN];
         fill_random_bytes(&mut buf)?;
@@ -1626,33 +1626,9 @@ pub fn seal_root_dir(
     )
 }
 
+/// Random bytes from the operating system, on every platform. Keys come from here, so there's no weaker fallback.
 fn fill_random_bytes(out: &mut [u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let mut f = File::open("/dev/urandom")?;
-        f.read_exact(out)?;
-        return Ok(());
-    }
-    #[cfg(not(unix))]
-    {
-        // Deterministic fallback only for non-Unix targets without /dev/urandom.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let pid = std::process::id();
-        let addr = out.as_ptr() as usize;
-        let mut h = Sha256::new();
-        h.update(b"tsb1/fallback-rng\0");
-        h.update(now.to_le_bytes());
-        h.update(pid.to_le_bytes());
-        h.update(addr.to_le_bytes());
-        let d = h.finalize();
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = d[i % d.len()];
-        }
-        Ok(())
-    }
+    getrandom::getrandom(out).map_err(|e| Error::Io(std::io::Error::other(format!("no random bytes from the system: {e}"))))
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -1702,6 +1678,15 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn keys_come_from_the_systems_random_source() {
+        // The old fallback built every byte from one hash of the clock, so longer requests repeated every 32 bytes.
+        let mut b = [0u8; 96];
+        fill_random_bytes(&mut b).unwrap();
+        assert!(b[..32] != b[32..64] && b[32..64] != b[64..]);
+        assert_ne!(StoreKey::generate().unwrap().0, StoreKey::generate().unwrap().0);
     }
 
     #[test]

@@ -255,27 +255,92 @@ fn import_reads_agent_folders_and_names_projects() {
     fs::remove_dir_all(&d).unwrap();
 }
 
-#[cfg(unix)]
+/// Agents each start their own server on one log, so several programs write and search it at once.
+#[test]
+fn programs_share_a_log_at_the_same_time() {
+    let d = dir("programs");
+    let (programs, rounds) = (4, 6);
+    let servers: Vec<_> = (0..programs)
+        .map(|p| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_excellentdb"))
+                .args(["mcp", "--store", d.to_str().unwrap()])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let call = |id: usize, name: &str, args: Value| {
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
+            };
+            let mut lines = format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+            );
+            for r in 0..rounds {
+                let turns = json!([{"role": "user", "text": format!("lemur{p}x{r} from a program")}]);
+                lines += &format!("{}\n", call(2 * r + 1, "log_append", json!({"session": format!("p{p}"), "turns": turns})));
+                lines += &format!("{}\n", call(2 * r + 2, "log_search", json!({"query": format!("lemur{p}x{r}")})));
+            }
+            c.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+            c
+        })
+        .collect();
+    for (p, c) in servers.into_iter().enumerate() {
+        let out = c.wait_with_output().unwrap();
+        let replies: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.len(), 2 * rounds + 1);
+        for (i, r) in replies.iter().enumerate() {
+            assert!(r["error"].is_null() && r["result"]["isError"] != true, "program {p}: {r}");
+            if i > 0 && i % 2 == 0 {
+                assert!(r.to_string().contains(&format!("p{p}#{}", i / 2)), "program {p} can't find its entry: {r}");
+            }
+        }
+    }
+    let mut log = LogStore::open(&d).unwrap();
+    for p in 0..programs {
+        assert_eq!(log.session_turns(&format!("p{p}")).unwrap().len(), rounds);
+    }
+    fs::remove_dir_all(&d).unwrap();
+}
+
 #[test]
 fn setup_connects_agents_through_their_own_commands() {
-    use std::os::unix::fs::PermissionsExt;
     let d = dir("setup");
     let bin = d.join("bin");
     fs::create_dir_all(&bin).unwrap();
     // Stand-ins that record their arguments; `mcp get` fails until the server was added.
     for name in ["claude", "codex"] {
-        let p = bin.join(name);
         let seen = d.join(name);
-        let script = format!(
-            "#!/bin/sh\nif [ \"$2\" = get ]; then test -f '{0}'; exit; fi\nprintf '%s\\n' \"$*\" >> '{0}'\n",
-            seen.display()
-        );
-        fs::write(&p, script).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = bin.join(name);
+            let script = format!(
+                "#!/bin/sh\nif [ \"$2\" = get ]; then test -f '{0}'; exit; fi\nprintf '%s\\n' \"$*\" >> '{0}'\n",
+                seen.display()
+            );
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)] // npm installs agents as .cmd files there
+        fs::write(
+            bin.join(format!("{name}.cmd")),
+            format!(
+                "@echo off\r\nif \"%~2\"==\"get\" goto get\r\n>>\"{0}\" echo %*\r\nexit /b 0\r\n:get\r\nif exist \"{0}\" exit /b 0\r\nexit /b 1\r\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
     }
+    let npx = if cfg!(windows) { "cmd /c npx -y excellentdb mcp" } else { "npx -y excellentdb mcp" };
+    // What a stand-in was called with. A .cmd file sees the quotes too.
+    let seen = |name: &str| fs::read_to_string(d.join(name)).unwrap().replace('"', "").trim_end().to_owned();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(["/bin", "/usr/bin"].map(PathBuf::from)),
+    )
+    .unwrap();
     let setup = |args: &[&str], npm: bool| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_excellentdb"));
-        c.arg("setup").args(args).env("PATH", format!("{}:/bin:/usr/bin", bin.display())).env("HOME", &d);
+        c.arg("setup").args(args).env("PATH", &path).env("HOME", &d).env("USERPROFILE", &d);
         c.env_remove("EXCELLENTDB_STORE").env_remove("EXCELLENTDB_NPM").stdin(Stdio::null());
         if npm {
             c.env("EXCELLENTDB_NPM", "1");
@@ -284,16 +349,16 @@ fn setup_connects_agents_through_their_own_commands() {
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned())
     };
     assert!(!setup(&[], true).0, "a script has to say --yes");
-    assert!(setup(&["--dry-run"], true).1.contains("claude mcp add --scope user excellentdb -- npx -y excellentdb mcp"));
+    assert!(setup(&["--dry-run"], true).1.contains(&format!("claude mcp add --scope user excellentdb -- {npx}")));
     assert!(!d.join("claude").exists());
 
     assert!(setup(&["claude", "--yes"], true).0);
-    assert_eq!(fs::read_to_string(d.join("claude")).unwrap(), "mcp add --scope user excellentdb -- npx -y excellentdb mcp\n");
+    assert_eq!(seen("claude"), format!("mcp add --scope user excellentdb -- {npx}"));
     assert!(!d.join("codex").exists() && !d.join(".excellentdb").exists(), "nothing else was touched");
     let (ok, said) = setup(&["--yes", "--read-only", "--store", "/logs"], false);
     assert!(ok && said.contains("Claude Code already has ExcellentDB"));
     let exe = env!("CARGO_BIN_EXE_excellentdb");
-    let codex = fs::read_to_string(d.join("codex")).unwrap();
-    assert_eq!(codex, format!("mcp add excellentdb -- {exe} mcp --store /logs --read-only\n"));
+    let logs = std::path::absolute("/logs").unwrap(); // on Windows, with the drive
+    assert_eq!(seen("codex"), format!("mcp add excellentdb -- {exe} mcp --store {} --read-only", logs.display()));
     fs::remove_dir_all(&d).unwrap();
 }
