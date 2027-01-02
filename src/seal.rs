@@ -28,8 +28,8 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
+use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -63,14 +63,19 @@ pub const SEAL_META_FILE: &str = "seal.json";
 pub const DEFAULT_SEAL_BLOCK_SIZE: usize = 64 * 1024;
 /// Default plaintext block size for small random-access index objects (`dict.bin`, `postings.bin`).
 pub const DEFAULT_INDEX_SEAL_BLOCK_SIZE: usize = 16 * 1024;
-/// Default plaintext block size for `g/slots.bin` (4 KiB so a 128B slot probe stays tiny).
-pub const DEFAULT_GLOBAL_SLOTS_SEAL_BLOCK_SIZE: usize = 4 * 1024;
-/// Default plaintext block size for `g/post.bin` (16 KiB per GLOBAL-INDEX.md).
-pub const DEFAULT_GLOBAL_POST_SEAL_BLOCK_SIZE: usize = 16 * 1024;
+/// Default plaintext block size for `g/slots.bin` (1 KiB so a 176B slot probe avoids 23x over-read).
+pub const DEFAULT_GLOBAL_SLOTS_SEAL_BLOCK_SIZE: usize = 1024;
+/// Default plaintext block size for `g/post.bin` (4 KiB to minimize cold prefix over-read).
+pub const DEFAULT_GLOBAL_POST_SEAL_BLOCK_SIZE: usize = 4 * 1024;
+/// Default plaintext block size for `g/ids.bin` (1 KiB so cold queries decrypt only the header
+/// + top-K UUID blocks instead of the entire ID table — 18.3 MiB at 1.14M traces).
+pub const DEFAULT_GLOBAL_IDS_SEAL_BLOCK_SIZE: usize = 1024;
+/// Default plaintext block size for `g/fwd.bin` (1 KiB = 16 docs of 64-byte forward bitmaps).
+pub const DEFAULT_GLOBAL_FWD_SEAL_BLOCK_SIZE: usize = 1024;
 /// Default skipped-gap coalescing window for [`SealedBlob::read_batch`] (128 KiB).
 pub const DEFAULT_COALESCE_GAP_BYTES: usize = 128 * 1024;
-/// Minimum supported plaintext block size (allows small-block unit testing).
-pub const MIN_SEAL_BLOCK_SIZE: usize = 4 * 1024;
+/// Minimum supported plaintext block size (1 KiB; supports compact sealed global slot probes).
+pub const MIN_SEAL_BLOCK_SIZE: usize = 1024;
 /// Maximum supported plaintext block size (4 MiB).
 pub const MAX_SEAL_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
@@ -327,6 +332,14 @@ impl Default for SealOptions {
             "g/post.bin".to_owned(),
             DEFAULT_GLOBAL_POST_SEAL_BLOCK_SIZE,
         );
+        object_block_sizes.insert(
+            "g/ids.bin".to_owned(),
+            DEFAULT_GLOBAL_IDS_SEAL_BLOCK_SIZE,
+        );
+        object_block_sizes.insert(
+            "g/fwd.bin".to_owned(),
+            DEFAULT_GLOBAL_FWD_SEAL_BLOCK_SIZE,
+        );
         Self {
             block_size: DEFAULT_SEAL_BLOCK_SIZE,
             part_size: DEFAULT_PART_SIZE,
@@ -394,22 +407,33 @@ fn derive_keys(store_key: &StoreKey, store_id: &[u8; SEAL_STORE_ID_LEN]) -> Resu
     Ok(DerivedKeys { enc_key, key_id })
 }
 
+fn nonce_prefix_hasher(store_id: &[u8; SEAL_STORE_ID_LEN], object_name: &str) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(b"tsb1/nonce\0");
+    h.update(store_id);
+    h.update((object_name.len() as u32).to_le_bytes());
+    h.update(object_name.as_bytes());
+    h
+}
+
+#[inline]
+fn derive_block_nonce_from_prefix(prefix: &Sha256, block_index: u64) -> [u8; SEAL_NONCE_LEN] {
+    let mut h = prefix.clone();
+    h.update(block_index.to_le_bytes());
+    let digest = h.finalize();
+    let mut nonce = [0u8; SEAL_NONCE_LEN];
+    nonce.copy_from_slice(&digest[..SEAL_NONCE_LEN]);
+    nonce
+}
+
 /// Deterministic 24-byte XChaCha20 nonce from `(store_id, object_name, block_index)`.
 pub fn derive_block_nonce(
     store_id: &[u8; SEAL_STORE_ID_LEN],
     object_name: &str,
     block_index: u64,
 ) -> [u8; SEAL_NONCE_LEN] {
-    let mut h = Sha256::new();
-    h.update(b"tsb1/nonce\0");
-    h.update(store_id);
-    h.update((object_name.len() as u32).to_le_bytes());
-    h.update(object_name.as_bytes());
-    h.update(block_index.to_le_bytes());
-    let digest = h.finalize();
-    let mut nonce = [0u8; SEAL_NONCE_LEN];
-    nonce.copy_from_slice(&digest[..SEAL_NONCE_LEN]);
-    nonce
+    let prefix = nonce_prefix_hasher(store_id, object_name);
+    derive_block_nonce_from_prefix(&prefix, block_index)
 }
 
 fn build_aad(header: &[u8; SEAL_HEADER_LEN], object_name: &str, block_index: u64) -> Vec<u8> {
@@ -462,15 +486,17 @@ fn seal_one_block(
     Ok(())
 }
 
-/// Unseal and authenticate one sealed block at `(object_name, block_index)`.
-fn unseal_one_block(
+/// Unseal and authenticate one sealed block directly into `dst`, using stack AAD and a
+/// pre-hashed nonce prefix to eliminate per-block heap allocations.
+fn unseal_one_block_into(
     cipher: &XChaCha20Poly1305,
     expected_key_id: &[u8; SEAL_KEY_ID_LEN],
-    store_id: &[u8; SEAL_STORE_ID_LEN],
+    nonce_prefix: &Sha256,
     object_name: &str,
     block_index: u64,
     sealed_block: &[u8],
-) -> Result<Vec<u8>> {
+    dst: &mut [u8],
+) -> Result<usize> {
     if sealed_block.len() < SEAL_BLOCK_OVERHEAD {
         return Err(Error::Format(format!(
             "truncated sealed block for {object_name}#{block_index}: {} bytes",
@@ -493,28 +519,195 @@ fn unseal_one_block(
             "key id mismatch for {object_name}#{block_index} (wrong store key?)"
         )));
     }
-    let expected_nonce = derive_block_nonce(store_id, object_name, block_index);
+    let expected_nonce = derive_block_nonce_from_prefix(nonce_prefix, block_index);
     if &sealed_block[13..37] != &expected_nonce {
         return Err(Error::Codec(format!(
             "nonce mismatch for {object_name}#{block_index} (moved or tampered block)"
         )));
     }
-    let mut header = [0u8; SEAL_HEADER_LEN];
-    header.copy_from_slice(&sealed_block[0..SEAL_HEADER_LEN]);
-    let aad = build_aad(&header, object_name, block_index);
-    cipher
-        .decrypt(
+    let pt_len = sealed_block.len() - SEAL_BLOCK_OVERHEAD;
+    if dst.len() != pt_len {
+        return Err(Error::Format(format!(
+            "destination length mismatch for {object_name}#{block_index}: {} != {pt_len}",
+            dst.len()
+        )));
+    }
+    let header = &sealed_block[0..SEAL_HEADER_LEN];
+    let ct_end = SEAL_HEADER_LEN + pt_len;
+    dst.copy_from_slice(&sealed_block[SEAL_HEADER_LEN..ct_end]);
+    let tag = Tag::from_slice(&sealed_block[ct_end..]);
+
+    const STACK_AAD_CAP: usize = 160;
+    let aad_len = SEAL_HEADER_LEN + object_name.len() + 8;
+    let dec_res = if aad_len <= STACK_AAD_CAP {
+        let mut aad_buf = [0u8; STACK_AAD_CAP];
+        aad_buf[0..SEAL_HEADER_LEN].copy_from_slice(header);
+        aad_buf[SEAL_HEADER_LEN..SEAL_HEADER_LEN + object_name.len()]
+            .copy_from_slice(object_name.as_bytes());
+        aad_buf[SEAL_HEADER_LEN + object_name.len()..aad_len]
+            .copy_from_slice(&block_index.to_le_bytes());
+        cipher.decrypt_in_place_detached(
             XNonce::from_slice(&expected_nonce),
-            Payload {
-                msg: &sealed_block[SEAL_HEADER_LEN..],
-                aad: &aad,
-            },
+            &aad_buf[..aad_len],
+            dst,
+            tag,
         )
-        .map_err(|_| {
-            Error::Codec(format!(
-                "AEAD authentication failed for {object_name}#{block_index} (tampered, moved, or wrong key)"
-            ))
-        })
+    } else {
+        let mut hdr_arr = [0u8; SEAL_HEADER_LEN];
+        hdr_arr.copy_from_slice(header);
+        let aad = build_aad(&hdr_arr, object_name, block_index);
+        cipher.decrypt_in_place_detached(
+            XNonce::from_slice(&expected_nonce),
+            &aad,
+            dst,
+            tag,
+        )
+    };
+    dec_res.map_err(|_| {
+        Error::Codec(format!(
+            "AEAD authentication failed for {object_name}#{block_index} (tampered, moved, or wrong key)"
+        ))
+    })?;
+    Ok(pt_len)
+}
+
+/// Unseal a contiguous run of sealed blocks into one contiguous plaintext buffer, with
+/// zero per-block allocations and intra-run Rayon parallelism for runs >= 128 KiB.
+#[allow(clippy::too_many_arguments)]
+fn unseal_block_run_with_prefix(
+    cipher: &XChaCha20Poly1305,
+    expected_key_id: &[u8; SEAL_KEY_ID_LEN],
+    nonce_prefix: &Sha256,
+    object_name: &str,
+    bsize: usize,
+    start_blk: u64,
+    expected_max_blks: Option<usize>,
+    buf: &[u8],
+) -> Result<Vec<u8>> {
+    if buf.len() < SEAL_BLOCK_OVERHEAD {
+        return Err(Error::Format(match expected_max_blks {
+            Some(max_b) => {
+                let end_blk = start_blk + (max_b.saturating_sub(1) as u64);
+                format!(
+                    "truncated sealed block run {object_name}[{start_blk}..={end_blk}]: {} bytes",
+                    buf.len()
+                )
+            }
+            None => format!("truncated sealed object {object_name}: {} bytes", buf.len()),
+        }));
+    }
+    let stride = bsize + SEAL_BLOCK_OVERHEAD;
+    let full_blks = buf.len() / stride;
+    let rem = buf.len() % stride;
+    if rem > 0 && rem < SEAL_BLOCK_OVERHEAD {
+        let bi = start_blk + (full_blks as u64);
+        return Err(Error::Format(format!(
+            "truncated sealed block for {object_name}#{bi}: {rem} bytes"
+        )));
+    }
+    let num_blks = full_blks + usize::from(rem > 0);
+    if let Some(max_b) = expected_max_blks {
+        if num_blks > max_b {
+            let end_blk = start_blk + (max_b.saturating_sub(1) as u64);
+            return Err(Error::Format(format!(
+                "unexpected extra blocks returned for {object_name}[{start_blk}..={end_blk}]"
+            )));
+        }
+    }
+    let last_pt_len = if rem > 0 { rem - SEAL_BLOCK_OVERHEAD } else { bsize };
+    let total_plain_len = if rem > 0 {
+        full_blks * bsize + last_pt_len
+    } else {
+        full_blks * bsize
+    };
+    if total_plain_len == 0 {
+        unseal_one_block_into(
+            cipher,
+            expected_key_id,
+            nonce_prefix,
+            object_name,
+            start_blk,
+            buf,
+            &mut [],
+        )?;
+        return Ok(Vec::new());
+    }
+
+    let mut plain = vec![0u8; total_plain_len];
+    #[cfg(feature = "parallel")]
+    {
+        const PARALLEL_RUN_MIN_CT_BYTES: usize = 128 * 1024;
+        let blocks_per_task = (64 * 1024 / bsize).max(1);
+        if buf.len() >= PARALLEL_RUN_MIN_CT_BYTES
+            && num_blks >= 2 * blocks_per_task
+            && (rem == 0 || last_pt_len > 0)
+        {
+            let ct_chunk_len = blocks_per_task * stride;
+            let pt_chunk_len = blocks_per_task * bsize;
+            buf.par_chunks(ct_chunk_len)
+                .zip(plain.par_chunks_mut(pt_chunk_len))
+                .enumerate()
+                .try_for_each(|(ti, (ct_grp, pt_grp))| -> Result<()> {
+                    let base_bi = start_blk + (ti * blocks_per_task) as u64;
+                    let mut pt_off = 0usize;
+                    for (local_i, ct_blk) in ct_grp.chunks(stride).enumerate() {
+                        let pt_len = ct_blk.len() - SEAL_BLOCK_OVERHEAD;
+                        unseal_one_block_into(
+                            cipher,
+                            expected_key_id,
+                            nonce_prefix,
+                            object_name,
+                            base_bi + (local_i as u64),
+                            ct_blk,
+                            &mut pt_grp[pt_off..pt_off + pt_len],
+                        )?;
+                        pt_off += pt_len;
+                    }
+                    Ok(())
+                })?;
+            return Ok(plain);
+        }
+    }
+
+    let mut pt_off = 0usize;
+    for (local_i, ct_blk) in buf.chunks(stride).enumerate() {
+        let pt_len = ct_blk.len() - SEAL_BLOCK_OVERHEAD;
+        unseal_one_block_into(
+            cipher,
+            expected_key_id,
+            nonce_prefix,
+            object_name,
+            start_blk + (local_i as u64),
+            ct_blk,
+            &mut plain[pt_off..pt_off + pt_len],
+        )?;
+        pt_off += pt_len;
+    }
+    Ok(plain)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unseal_block_run(
+    cipher: &XChaCha20Poly1305,
+    expected_key_id: &[u8; SEAL_KEY_ID_LEN],
+    store_id: &[u8; SEAL_STORE_ID_LEN],
+    object_name: &str,
+    bsize: usize,
+    start_blk: u64,
+    expected_max_blks: Option<usize>,
+    buf: &[u8],
+) -> Result<Vec<u8>> {
+    let nonce_prefix = nonce_prefix_hasher(store_id, object_name);
+    unseal_block_run_with_prefix(
+        cipher,
+        expected_key_id,
+        &nonce_prefix,
+        object_name,
+        bsize,
+        start_blk,
+        expected_max_blks,
+        buf,
+    )
 }
 
 /// Seal a complete object's plaintext bytes into fixed-size `TSB1` blocks.
@@ -577,49 +770,16 @@ fn unseal_bytes_with_cipher(
     object_name: &str,
     sealed: &[u8],
 ) -> Result<Vec<u8>> {
-    if sealed.len() < SEAL_BLOCK_OVERHEAD {
-        return Err(Error::Format(format!(
-            "truncated sealed object {object_name}: {} bytes",
-            sealed.len()
-        )));
-    }
-    let stride = block_size + SEAL_BLOCK_OVERHEAD;
-    let num_blocks = sealed.len().div_ceil(stride);
-    #[cfg(feature = "parallel")]
-    if num_blocks >= 4 {
-        let chunks: Vec<(u64, &[u8])> = sealed
-            .chunks(stride)
-            .enumerate()
-            .map(|(bi, blk)| (bi as u64, blk))
-            .collect();
-        let parts: Result<Vec<Vec<u8>>> = chunks
-            .par_iter()
-            .map(|&(bi, blk)| {
-                unseal_one_block(cipher, expected_key_id, store_id, object_name, bi, blk)
-            })
-            .collect();
-        let parts = parts?;
-        let mut plain =
-            Vec::with_capacity(sealed.len().saturating_sub(num_blocks * SEAL_BLOCK_OVERHEAD));
-        for p in parts {
-            plain.extend_from_slice(&p);
-        }
-        return Ok(plain);
-    }
-    let mut plain =
-        Vec::with_capacity(sealed.len().saturating_sub(num_blocks * SEAL_BLOCK_OVERHEAD));
-    for (bi, blk) in sealed.chunks(stride).enumerate() {
-        let dec = unseal_one_block(
-            cipher,
-            expected_key_id,
-            store_id,
-            object_name,
-            bi as u64,
-            blk,
-        )?;
-        plain.extend_from_slice(&dec);
-    }
-    Ok(plain)
+    unseal_block_run(
+        cipher,
+        expected_key_id,
+        store_id,
+        object_name,
+        block_size,
+        0,
+        None,
+        sealed,
+    )
 }
 
 /// Convert sealed ciphertext byte length to exact logical plaintext byte length.
@@ -907,7 +1067,15 @@ impl<B: Blob> Blob for SealedBlob<B> {
             let bsize_u64 = bsize as u64;
             let stride = bsize + SEAL_BLOCK_OVERHEAD;
             let stride_u64 = stride as u64;
-            let max_gap_blks = (self.coalesce_gap_bytes / bsize) as u64;
+            // Never bridge unrelated gaps on locally cached `g/ids.bin` (zero network RTT,
+            // so decrypting extra gap blocks between random top-K UUIDs is pure waste).
+            let max_gap_blks = if (name == "g/ids.bin" && self.inner.is_ids_locally_cached())
+                || name == "g/fwd.bin"
+            {
+                0
+            } else {
+                (self.coalesce_gap_bytes / bsize) as u64
+            };
 
             spans.sort_unstable_by_key(|&(fb, lb, _, _, _, _)| (fb, lb));
             let mut idx = 0;
@@ -962,15 +1130,36 @@ impl<B: Blob> Blob for SealedBlob<B> {
 
         let inner_bufs = self.inner.read_batch(&inner_reqs)?;
 
-        // Decrypt each unique inner fetch once (in parallel across cores when beneficial).
-        let decrypt_one = |(meta, buf): (&InnerFetch<'_>, &Vec<u8>)| -> Result<Vec<u8>> {
-            match *meta {
-                InnerFetch::Whole { name, bsize } => unseal_bytes_with_cipher(
+        // Precompute SHA-256 nonce prefix once per unique object name in this batch
+        // (avoids hashing the object name 700x for sparse `g/ids.bin` or `g/fwd.bin` fetches).
+        let mut prefix_map: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut prefixes: Vec<Sha256> = Vec::new();
+        let mut meta_prefix_idx: Vec<usize> = Vec::with_capacity(inner_meta.len());
+        for m in &inner_meta {
+            let obj_name = match *m {
+                InnerFetch::Whole { name, .. } | InnerFetch::BlockRun { name, .. } => name,
+            };
+            let pi = *prefix_map.entry(obj_name).or_insert_with(|| {
+                let idx = prefixes.len();
+                prefixes.push(nonce_prefix_hasher(&st.meta.store_id, obj_name));
+                idx
+            });
+            meta_prefix_idx.push(pi);
+        }
+
+        // Decrypt each unique inner fetch once (coarse-chunked in parallel across cores when beneficial).
+        let decrypt_item = |i: usize| -> Result<Vec<u8>> {
+            let prefix = &prefixes[meta_prefix_idx[i]];
+            let buf = &inner_bufs[i];
+            match inner_meta[i] {
+                InnerFetch::Whole { name, bsize } => unseal_block_run_with_prefix(
                     &st.cipher,
                     &st.meta.key_id,
-                    &st.meta.store_id,
-                    bsize,
+                    prefix,
                     name,
+                    bsize,
+                    0,
+                    None,
                     buf,
                 ),
                 InnerFetch::BlockRun {
@@ -979,73 +1168,90 @@ impl<B: Blob> Blob for SealedBlob<B> {
                     start_blk,
                     end_blk,
                 } => {
-                    if buf.len() < SEAL_BLOCK_OVERHEAD {
-                        return Err(Error::Format(format!(
-                            "truncated sealed block run {name}[{start_blk}..={end_blk}]: {} bytes",
-                            buf.len()
-                        )));
-                    }
-                    let stride = bsize + SEAL_BLOCK_OVERHEAD;
                     let expected_max_blks = (end_blk - start_blk + 1) as usize;
-                    let mut plain =
-                        Vec::with_capacity(buf.len().saturating_sub(SEAL_BLOCK_OVERHEAD));
-                    let mut got_blks = 0usize;
-                    for (local_i, chunk) in buf.chunks(stride).enumerate() {
-                        let bi = start_blk + (local_i as u64);
-                        let dec = unseal_one_block(
-                            &st.cipher,
-                            &st.meta.key_id,
-                            &st.meta.store_id,
-                            name,
-                            bi,
-                            chunk,
-                        )?;
-                        plain.extend_from_slice(&dec);
-                        got_blks += 1;
-                    }
-                    if got_blks > expected_max_blks {
-                        return Err(Error::Format(format!(
-                            "unexpected extra blocks returned for {name}[{start_blk}..={end_blk}]"
-                        )));
-                    }
-                    Ok(plain)
+                    unseal_block_run_with_prefix(
+                        &st.cipher,
+                        &st.meta.key_id,
+                        prefix,
+                        name,
+                        bsize,
+                        start_blk,
+                        Some(expected_max_blks),
+                        buf,
+                    )
                 }
             }
         };
 
-        let decrypted: Vec<Vec<u8>> = {
+        let mut decrypted: Vec<Vec<u8>> = {
             #[cfg(feature = "parallel")]
             {
-                if inner_meta.len() >= 2 {
-                    inner_meta
-                        .par_iter()
-                        .zip(inner_bufs.par_iter())
-                        .map(decrypt_one)
+                const PARALLEL_DECRYPT_MIN_CT_BYTES: usize = 128 * 1024;
+                let total_ct_bytes: usize = inner_bufs.iter().map(|b| b.len()).sum();
+                let n_items = inner_meta.len();
+                if n_items >= 16 && total_ct_bytes >= PARALLEL_DECRYPT_MIN_CT_BYTES {
+                    let chunk_sz = (n_items / 8).max(8);
+                    let n_chunks = n_items.div_ceil(chunk_sz);
+                    let nested: Vec<Vec<Vec<u8>>> = (0..n_chunks)
+                        .into_par_iter()
+                        .map(|ci| {
+                            let s = ci * chunk_sz;
+                            let e = (s + chunk_sz).min(n_items);
+                            let mut local = Vec::with_capacity(e - s);
+                            for idx in s..e {
+                                local.push(decrypt_item(idx)?);
+                            }
+                            Ok(local)
+                        })
+                        .collect::<Result<Vec<Vec<Vec<u8>>>>>()?;
+                    let mut flat = Vec::with_capacity(n_items);
+                    for grp in nested {
+                        flat.extend(grp);
+                    }
+                    flat
+                } else if n_items >= 2 && total_ct_bytes >= PARALLEL_DECRYPT_MIN_CT_BYTES {
+                    (0..n_items)
+                        .into_par_iter()
+                        .map(decrypt_item)
                         .collect::<Result<Vec<Vec<u8>>>>()?
                 } else {
-                    inner_meta
-                        .iter()
-                        .zip(inner_bufs.iter())
-                        .map(decrypt_one)
+                    (0..n_items)
+                        .map(decrypt_item)
                         .collect::<Result<Vec<Vec<u8>>>>()?
                 }
             }
             #[cfg(not(feature = "parallel"))]
             {
-                inner_meta
-                    .iter()
-                    .zip(inner_bufs.iter())
-                    .map(decrypt_one)
+                (0..inner_meta.len())
+                    .map(decrypt_item)
                     .collect::<Result<Vec<Vec<u8>>>>()?
             }
         };
+
+        // Count references per decrypted inner buffer so single-consumer fetches move in place
+        // instead of allocating and copying (e.g. 2.28 MB `q_s1` at 1.14M traces).
+        let mut use_count = vec![0u32; inner_meta.len()];
+        for plan in &plans {
+            match *plan {
+                ReqPlan::Empty => {}
+                ReqPlan::Whole { fetch_idx } | ReqPlan::Range { fetch_idx, .. } => {
+                    use_count[fetch_idx] = use_count[fetch_idx].saturating_add(1);
+                }
+            }
+        }
 
         // Assemble outputs for each original request in order.
         let mut out = Vec::with_capacity(reqs.len());
         for (req, plan) in reqs.iter().zip(plans.into_iter()) {
             match plan {
                 ReqPlan::Empty => out.push(Vec::new()),
-                ReqPlan::Whole { fetch_idx } => out.push(decrypted[fetch_idx].clone()),
+                ReqPlan::Whole { fetch_idx } => {
+                    if use_count[fetch_idx] == 1 {
+                        out.push(std::mem::take(&mut decrypted[fetch_idx]));
+                    } else {
+                        out.push(decrypted[fetch_idx].clone());
+                    }
+                }
                 ReqPlan::Range {
                     fetch_idx,
                     run_start_blk,
@@ -1054,27 +1260,40 @@ impl<B: Blob> Blob for SealedBlob<B> {
                     plain_len,
                     clamped,
                 } => {
-                    let run_plain = &decrypted[fetch_idx];
+                    let run_len = decrypted[fetch_idx].len();
                     let rel_start = (plain_offset - run_start_blk * bsize) as usize;
-                    if clamped {
-                        if rel_start >= run_plain.len() {
-                            out.push(Vec::new());
+                    let end_opt = if clamped {
+                        if rel_start >= run_len {
+                            None
                         } else {
-                            let end = rel_start.saturating_add(plain_len).min(run_plain.len());
-                            out.push(run_plain[rel_start..end].to_vec());
+                            Some(rel_start.saturating_add(plain_len).min(run_len))
                         }
                     } else {
                         let end = rel_start.checked_add(plain_len).ok_or_else(|| {
                             Error::Format("plaintext range overflow".into())
                         })?;
-                        if end > run_plain.len() {
+                        if end > run_len {
                             return Err(Error::Format(format!(
                                 "range [{plain_offset}..{}) exceeds decrypted plaintext length for {}",
                                 plain_offset + plain_len as u64,
                                 req.name
                             )));
                         }
-                        out.push(run_plain[rel_start..end].to_vec());
+                        Some(end)
+                    };
+                    if let Some(end) = end_opt {
+                        if use_count[fetch_idx] == 1 {
+                            let mut v = std::mem::take(&mut decrypted[fetch_idx]);
+                            if rel_start > 0 {
+                                v.copy_within(rel_start..end, 0);
+                            }
+                            v.truncate(end - rel_start);
+                            out.push(v);
+                        } else {
+                            out.push(decrypted[fetch_idx][rel_start..end].to_vec());
+                        }
+                    } else {
+                        out.push(Vec::new());
                     }
                 }
             }
@@ -1105,6 +1324,10 @@ impl<B: Blob> Blob for SealedBlob<B> {
 
     fn prefer_sharded_probe(&self) -> bool {
         self.inner.prefer_sharded_probe()
+    }
+
+    fn is_ids_locally_cached(&self) -> bool {
+        self.inner.is_ids_locally_cached()
     }
 }
 
@@ -1628,7 +1851,8 @@ pub fn seal_root_dir(
 
 /// Random bytes from the operating system, on every platform. Keys come from here, so there's no weaker fallback.
 fn fill_random_bytes(out: &mut [u8]) -> Result<()> {
-    getrandom::getrandom(out).map_err(|e| Error::Io(std::io::Error::other(format!("no random bytes from the system: {e}"))))
+    getrandom::getrandom(out)
+        .map_err(|e| Error::Io(std::io::Error::other(format!("no random bytes from the system: {e}"))))
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {

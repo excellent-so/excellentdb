@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use excellentdb::log::LogStore;
+use excellentdb::log::{EntryMeta, LogStore};
 use excellentdb::Error;
 use serde_json::{json, Value};
 
@@ -151,9 +151,18 @@ struct Saver {
 }
 
 impl Saver {
-    fn save(&mut self, id: &str, project: &str, steps: &Value) -> excellentdb::Result<()> {
+    fn save(
+        &mut self,
+        id: &str,
+        project: &str,
+        steps: &Value,
+        meta: &EntryMeta,
+    ) -> excellentdb::Result<()> {
         let turns = super::mcp::turns_from(steps, "r", "t")?;
-        match self.log.sync_session(id, self.project.as_deref().unwrap_or(project), &turns) {
+        match self
+            .log
+            .sync_session_with_meta(id, self.project.as_deref().unwrap_or(project), &turns, meta)
+        {
             Ok(Some(_)) => self.added += 1,
             Ok(None) => self.unchanged += 1,
             Err(Error::InvalidInput(why)) => {
@@ -177,8 +186,30 @@ impl Saver {
                 continue;
             }
             let v: Value = serde_json::from_str(&line)?;
-            let id = v["id"].as_str().ok_or_else(|| Error::InvalidInput(format!("line {}: no id", n + 1)))?;
-            self.save(id, v["repo"].as_str().unwrap_or(""), &v["steps"])?;
+            let id = v["id"]
+                .as_str()
+                .ok_or_else(|| Error::InvalidInput(format!("line {}: no id", n + 1)))?;
+            let session = v["session"].as_str().unwrap_or(id);
+            let project = v["project"]
+                .as_str()
+                .or_else(|| v["repo"].as_str())
+                .unwrap_or("");
+            let tags: Vec<String> = v["tags"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let meta = EntryMeta {
+                repo: v["repo"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                author: v["author"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                agent: v["agent"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                tags,
+                at_ms: v["at_ms"].as_u64(),
+            };
+            self.save(session, project, &v["steps"], &meta)?;
         }
         Ok(())
     }
@@ -1153,7 +1184,12 @@ fn emit_trace(
         Sink::Log(s) => {
             let project = session_project(source_path);
             let project = project.as_deref().unwrap_or(provider.as_str());
-            s.save(trace_id, project, &rec["steps"]).map_err(|e| io::Error::other(e.to_string()))?;
+            let meta = EntryMeta {
+                agent: Some(provider.as_str().to_owned()),
+                ..EntryMeta::default()
+            };
+            s.save(trace_id, project, &rec["steps"], &meta)
+                .map_err(|e| io::Error::other(e.to_string()))?;
         }
     }
 
@@ -1459,7 +1495,7 @@ mod tests {
     fn sqlite_uris_hold_any_path() {
         assert_eq!(sqlite_uri(Path::new("/a b/50%?#.db")), "file:/a b/50%25%3f%23.db?mode=ro&immutable=1");
         #[cfg(windows)]
-        assert_eq!(sqlite_uri(Path::new(r"C:\Users\me\x.db")), "file:///C:/Users/me/x.db?mode=ro&immutable=1");
+        assert_eq!(sqlite_uri(Path::new(r"C:\work\me\x.db")), "file:///C:/work/me/x.db?mode=ro&immutable=1");
     }
 
     #[test]

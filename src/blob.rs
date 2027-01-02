@@ -132,6 +132,12 @@ pub trait Blob: Send + Sync {
     /// `seal.json` are stored as `<name>.p00000`, `<name>.p00001`, ... of up to `part_size`
     /// bytes each, with optional known logical byte lengths in `object_sizes`).
     fn configure_parts(&self, _part_size: u64, _object_sizes: &BTreeMap<String, u64>) {}
+
+    /// Return `true` when `g/ids.bin` is already cached on local disk and range reads on it
+    /// incur zero remote I/O (enables lazy header + top-K UUID lookups on cold queries).
+    fn is_ids_locally_cached(&self) -> bool {
+        false
+    }
 }
 
 /// Local-filesystem [`Blob`] implementation backed by a directory of segment files.
@@ -514,6 +520,10 @@ impl<B: Blob> ArcBlob<B> {
 impl<B: Blob> Blob for ArcBlob<B> {
     fn read_batch(&self, reqs: &[ReadReq<'_>]) -> Result<Vec<Vec<u8>>> {
         self.inner.read_batch(reqs)
+    }
+
+    fn is_ids_locally_cached(&self) -> bool {
+        self.inner.is_ids_locally_cached()
     }
 
     fn blob_len(&self, name: &str) -> Result<u64> {

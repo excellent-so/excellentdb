@@ -231,7 +231,9 @@ fn ingest_search_get_stats_and_custom_blob() {
     let st = store.stats().expect("stats");
     assert_eq!(st.docs, 5);
     assert!(st.total_bytes > 0);
-    assert_eq!(st.files.len(), 6);
+    assert_eq!(st.files.len(), 8);
+    assert!(st.files.iter().any(|(n, _)| n == excellentdb::PASSAGES_FILE));
+    assert!(st.files.iter().any(|(n, _)| n == excellentdb::REPOS_FILE));
 
     // 6. Pluggable Blob trait + cold search
     let wrapped = CountingBlobWrapper {
@@ -1108,6 +1110,18 @@ fn format9_and_v1_sidecar_compatibility_and_mixed_shards() {
     for fname in ["docs.idx", "dict.bin", "postings.bin", "vectors.bin"] {
         let p = s1_dir.join(fname);
         let mut b = fs::read(&p).unwrap();
+        if fname == "vectors.bin" {
+            let vd = excellentdb::decode_vectors(&b).unwrap();
+            b = excellentdb::encode_vectors_v11(
+                vd.num_vecs,
+                vd.dim,
+                &vd.trigram_idf,
+                &vd.vec_doc_ids,
+                &vd.scales,
+                &vd.vectors_i4,
+            )
+            .unwrap();
+        }
         b[4..8].copy_from_slice(&excellentdb::FORMAT_VERSION_V9.to_le_bytes());
         fs::write(&p, &b).unwrap();
     }
@@ -1790,13 +1804,17 @@ fn global_keyword_index_build_warm_cold_two_rounds_sealed_and_cli() {
             assert_eq!(a.score.to_bits(), b.score.to_bits());
         }
         if qi == 0 {
-            // First-ever query bootstraps g/ids.bin (1 round) + 2 query rounds = 3 rounds.
-            assert_eq!(cstats.rounds, 3, "first query should be 1 bootstrap + 2 rounds");
+            // First-ever query bootstraps g/ids.bin (1 round) + 1..=2 query rounds = 2..=3 rounds.
+            assert!(
+                (2..=3).contains(&cstats.rounds),
+                "first query should be 1 bootstrap + 1..=2 rounds, got {}",
+                cstats.rounds
+            );
         } else {
-            // Steady-state cold query: exact 2 rounds!
-            assert_eq!(
-                cstats.rounds, 2,
-                "steady-state cold global query must take exact 2 rounds, got {}",
+            // Steady-state cold query: 1 round (all inline df==1) or 2 rounds!
+            assert!(
+                (1..=2).contains(&cstats.rounds),
+                "steady-state cold global query must take 1..=2 rounds, got {}",
                 cstats.rounds
             );
         }
@@ -1869,9 +1887,9 @@ fn global_keyword_index_build_warm_cold_two_rounds_sealed_and_cli() {
                 assert_eq!(a.score.to_bits(), b.score.to_bits());
             }
             if qi > 0 {
-                assert_eq!(
-                    sstats.rounds, 2,
-                    "sealed steady-state cold global query must take exact 2 rounds, got {}",
+                assert!(
+                    (1..=2).contains(&sstats.rounds),
+                    "sealed steady-state cold global query must take 1..=2 rounds, got {}",
                     sstats.rounds
                 );
             }
@@ -1905,7 +1923,8 @@ fn global_keyword_index_build_warm_cold_two_rounds_sealed_and_cli() {
         );
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["global"], true);
-        assert_eq!(v["rounds"], 2);
+        let cli_rounds = v["rounds"].as_u64().unwrap();
+        assert!((1..=2).contains(&cli_rounds), "expected 1..=2 rounds, got {cli_rounds}");
         assert_eq!(v["ids"][0], "trace-oauth");
         assert!(v["hits"][0]["text"]
             .as_str()
@@ -2116,7 +2135,7 @@ fn global_streaming_build_no_docs_vectors_resume_budget_and_sharded_slots() {
     let sim_full = work.join("sim_plain_full");
     let sim_resumed = work.join("sim_plain_resumed");
     let part_opts = GlobalBuildOptions {
-        part_size: Some(8_192),
+        part_size: Some(4_096),
         resume: true,
         ..GlobalBuildOptions::default()
     };
@@ -2131,8 +2150,8 @@ fn global_streaming_build_no_docs_vectors_resume_budget_and_sharded_slots() {
     .expect("full parted plain build");
     assert!(full_st.parts_total >= 4);
     assert!(
-        full_st.peak_local_disk_bytes <= 8_192,
-        "remote-simulated peak local disk {} exceeded 1 part (8192 B)",
+        full_st.peak_local_disk_bytes <= 4_096,
+        "remote-simulated peak local disk {} exceeded 1 part (4096 B)",
         full_st.peak_local_disk_bytes
     );
 
@@ -2193,7 +2212,7 @@ fn global_streaming_build_no_docs_vectors_resume_budget_and_sharded_slots() {
     let ref_post = fs::read(ref_dir.join(GLOBAL_POST_FILE)).unwrap();
     let ref_slots = fs::read(ref_dir.join(GLOBAL_SLOTS_FILE)).unwrap();
     let ref_ids = fs::read(ref_dir.join(GLOBAL_IDS_FILE)).unwrap();
-    let parted_blob = LocalBlob::open(&sim_resumed).with_part_size(8_192);
+    let parted_blob = LocalBlob::open(&sim_resumed).with_part_size(4_096);
     assert_eq!(parted_blob.read_all(GLOBAL_POST_FILE).unwrap(), ref_post);
     assert_eq!(parted_blob.read_all(GLOBAL_SLOTS_FILE).unwrap(), ref_slots);
     assert_eq!(parted_blob.read_all(GLOBAL_IDS_FILE).unwrap(), ref_ids);
@@ -2262,9 +2281,10 @@ fn global_streaming_build_no_docs_vectors_resume_budget_and_sharded_slots() {
                 assert_eq!(a.score.to_bits(), b.score.to_bits());
             }
             if qi > 0 {
-                assert_eq!(
-                    cstats.rounds, 2,
-                    "{tag}: sharded slots cold query must stay strictly 2 rounds"
+                assert!(
+                    (1..=2).contains(&cstats.rounds),
+                    "{tag}: sharded slots cold query must stay 1..=2 rounds, got {}",
+                    cstats.rounds
                 );
             }
         }
@@ -2289,7 +2309,7 @@ fn global_streaming_build_no_docs_vectors_resume_budget_and_sharded_slots() {
         let sealed_full = work.join("sealed_full");
         let sealed_resumed = work.join("sealed_resumed");
         let s_opts = GlobalBuildOptions {
-            part_size: Some(16_384),
+            part_size: Some(4_096),
             resume: true,
             ..GlobalBuildOptions::default()
         };
@@ -2311,7 +2331,7 @@ fn global_streaming_build_no_docs_vectors_resume_budget_and_sharded_slots() {
         .expect("sealed full build");
         assert!(sf_st.sealed);
         assert!(sf_st.parts_total >= 4);
-        assert!(sf_st.peak_local_disk_bytes <= 16_384);
+        assert!(sf_st.peak_local_disk_bytes <= 4_096);
 
         // Kill after 2 sealed parts, then resume!
         let src_sb2 = SealedBlob::open(LocalBlob::open(&sealed_src), key.clone())
@@ -2813,7 +2833,8 @@ fn global_streaming_build_http_src_dst_prefix_and_resume() {
         let want_ids: Vec<&str> = ref_hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(got_ids, want_ids);
         if qi > 0 {
-            assert_eq!(sv["rounds"].as_u64().unwrap(), 2);
+            let r = sv["rounds"].as_u64().unwrap();
+            assert!((1..=2).contains(&r), "expected 1..=2 rounds, got {r}");
         }
     }
 
@@ -2843,12 +2864,20 @@ fn global_warm_store_demand_pages_blocks_and_reuses_cache() {
         };
         let rare = if i == 17 {
             "needle_delta_17 rare_gamma_token"
+        } else if i == 18 || i == 19 {
+            "rare_gamma_token background_noise"
         } else {
             "background_noise"
         };
         let mut uniq = String::new();
         for j in 0..32usize {
             uniq.push_str(&format!(" vocab_{i}_{j}"));
+        }
+        // Multi-doc cohort tokens (df >= 13) so g/post.bin stays multi-block even with
+        // inline df=1/2 slots and compact TF blocks.
+        let cohort = i % 20;
+        for j in 0..24usize {
+            uniq.push_str(&format!(" cohort_{cohort}_{j}"));
         }
         traces.push(Trace {
             id: format!("00000000-0000-4000-8000-{i:012x}"),
@@ -2929,4 +2958,1933 @@ fn global_warm_store_demand_pages_blocks_and_reuses_cache() {
     }
 
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn cold_vec_v12_parity_and_mixed_v11_v12_store() {
+    let work = fresh_temp_dir("cold_vec_v12_mixed");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).unwrap();
+
+    let mut lines = Vec::new();
+    for i in 0..80usize {
+        let tag = match i % 4 {
+            0 => "alpha_vec_kernel",
+            1 => "beta_cache_index",
+            2 => "gamma_shard_route",
+            _ => "delta_trace_store",
+        };
+        lines.push(format!(
+            r#"{{"id":"v12-doc-{i:03}","repo":"org/repo","steps":[{{"r":"user","t":"investigate {tag} latency item_{i:03} shared_term_common"}},{{"r":"assistant","t":"checked {tag} block directory and lossless original text payload_{i:03}"}}]}}"#
+        ));
+    }
+    let jsonl = lines.join("\n");
+    let s_v12 = work.join("store_v12");
+    let bp = excellentdb::scan_boilerplate_reader(Cursor::new(jsonl.as_bytes())).unwrap();
+    let opts = ShardOptions {
+        shard_bytes: 6_000,
+        ingest: IngestOptions {
+            boilerplate: Some(Arc::new(bp)),
+            ..IngestOptions::default()
+        },
+        ..ShardOptions::default()
+    };
+    let st = excellentdb::ingest_reader_sharded(Cursor::new(jsonl.as_bytes()), &s_v12, &opts).unwrap();
+    assert!(st.shards >= 2, "expected >=2 shards, got {}", st.shards);
+
+    // Default ingest must produce TSPV v12 on every shard.
+    let manifest = excellentdb::Manifest::from_json_bytes(&fs::read(s_v12.join("manifest.json")).unwrap()).unwrap();
+    for sh in &manifest.shards {
+        let vb = fs::read(s_v12.join(&sh.name).join(excellentdb::VECTORS_FILE)).unwrap();
+        assert_eq!(excellentdb::decode_vectors_version(&vb).unwrap(), excellentdb::VECTORS_VERSION_BLOCKED);
+    }
+
+    // Build all-v11 and mixed v11+v12 copies sharing everything else via copy.
+    let copy_dir_recursive = |src: &std::path::Path, dst: &std::path::Path| {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let e = entry.unwrap();
+            let p = e.path();
+            let out = dst.join(e.file_name());
+            if p.is_dir() {
+                fs::create_dir_all(&out).unwrap();
+                for inner in fs::read_dir(&p).unwrap() {
+                    let ie = inner.unwrap();
+                    fs::copy(ie.path(), out.join(ie.file_name())).unwrap();
+                }
+            } else {
+                fs::copy(&p, &out).unwrap();
+            }
+        }
+    };
+    let s_v11 = work.join("store_v11");
+    let s_mix = work.join("store_mix");
+    copy_dir_recursive(&s_v12, &s_v11);
+    copy_dir_recursive(&s_v12, &s_mix);
+
+    for (si, sh) in manifest.shards.iter().enumerate() {
+        let vp = s_v12.join(&sh.name).join(excellentdb::VECTORS_FILE);
+        let vd = excellentdb::decode_vectors(&fs::read(&vp).unwrap()).unwrap();
+        let v11_bytes = excellentdb::encode_vectors_v11(
+            vd.num_vecs,
+            vd.dim,
+            &vd.trigram_idf,
+            &vd.vec_doc_ids,
+            &vd.scales,
+            &vd.vectors_i4,
+        )
+        .unwrap();
+        fs::write(s_v11.join(&sh.name).join(excellentdb::VECTORS_FILE), &v11_bytes).unwrap();
+        if si == 0 {
+            fs::write(s_mix.join(&sh.name).join(excellentdb::VECTORS_FILE), &v11_bytes).unwrap();
+        }
+    }
+
+    for dir in [&s_v11, &s_v12, &s_mix] {
+        let _ = excellentdb::build_global_index(dir, dir, None, &excellentdb::GlobalBuildOptions::default()).unwrap();
+    }
+
+    // Warm parity
+    let ms11 = MultiStore::open(&s_v11).unwrap();
+    let ms12 = MultiStore::open(&s_v12).unwrap();
+    let msm = MultiStore::open(&s_mix).unwrap();
+
+    let c11 = work.join("cache_v11");
+    let c12 = work.join("cache_v12");
+    let cm = work.join("cache_mix");
+    let queries = [
+        "alpha_vec_kernel item_004",
+        "beta_cache_index shared_term_common",
+        "gamma_shard_route delta_trace_store",
+        "shared_term_common payload_055",
+    ];
+    for q in queries {
+        let w11 = ms11.search(&Query::new(q, Mode::Vector, 10)).unwrap();
+        let w12 = ms12.search(&Query::new(q, Mode::Vector, 10)).unwrap();
+        let wm = msm.search(&Query::new(q, Mode::Vector, 10)).unwrap();
+        assert_eq!(w11.len(), w12.len());
+        assert_eq!(w11.len(), wm.len());
+        for ((a, b), c) in w11.iter().zip(w12.iter()).zip(wm.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.id, c.id);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+            assert_eq!(a.score.to_bits(), c.score.to_bits());
+        }
+
+        let b11 = excellentdb::GlobalCacheBlob::new(LocalBlob::open(&s_v11), &c11, "k11").unwrap();
+        let b12 = excellentdb::GlobalCacheBlob::new(LocalBlob::open(&s_v12), &c12, "k12").unwrap();
+        let bm = excellentdb::GlobalCacheBlob::new(LocalBlob::open(&s_mix), &cm, "km").unwrap();
+        let (h11, _) = excellentdb::cold_search_global_vec(&b11, q, 10).unwrap();
+        let (h12, _) = excellentdb::cold_search_global_vec(&b12, q, 10).unwrap();
+        let (hm, _) = excellentdb::cold_search_global_vec(&bm, q, 10).unwrap();
+        assert_eq!(h11.len(), h12.len());
+        assert_eq!(h11.len(), hm.len());
+        for ((a, b), c) in h11.iter().zip(h12.iter()).zip(hm.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.id, c.id);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+            assert_eq!(a.score.to_bits(), c.score.to_bits());
+        }
+    }
+
+    // Lossless `get` parity on sampled docs across all shards
+    for i in [0usize, 19, 40, 61, 79] {
+        let id = format!("v12-doc-{i:03}");
+        let g11 = ms11.get(&id).unwrap().unwrap();
+        let g12 = ms12.get(&id).unwrap().unwrap();
+        assert_eq!(g11, g12);
+    }
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[cfg(feature = "seal")]
+#[test]
+fn cold_vec_v12_sealed_64k_and_16k_parity() {
+    use excellentdb::{seal_store_dir, SealOptions, SealedBlob, StoreKey};
+    let work = fresh_temp_dir("cold_vec_v12_sealed");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).unwrap();
+
+    let mut lines = Vec::new();
+    for i in 0..120usize {
+        lines.push(format!(
+            r#"{{"id":"seal-doc-{i:03}","repo":"org/repo","steps":[{{"r":"user","t":"query_tok_{} shared_seal_term doc_{i:03}"}},{{"r":"assistant","t":"response body for sealed vector block test number_{i:03} with extra padding tokens alpha beta gamma delta epsilon"}}]}}"#,
+            i % 7
+        ));
+    }
+    let jsonl = lines.join("\n");
+    let plain = work.join("plain");
+    let bp = excellentdb::scan_boilerplate_reader(Cursor::new(jsonl.as_bytes())).unwrap();
+    excellentdb::ingest_reader_sharded(
+        Cursor::new(jsonl.as_bytes()),
+        &plain,
+        &ShardOptions {
+            shard_bytes: 20_000,
+            ingest: IngestOptions {
+                boilerplate: Some(Arc::new(bp)),
+                ..IngestOptions::default()
+            },
+            ..ShardOptions::default()
+        },
+    )
+    .unwrap();
+    let _ = excellentdb::build_global_index(&plain, &plain, None, &excellentdb::GlobalBuildOptions::default()).unwrap();
+
+    let key = StoreKey::generate().unwrap();
+    let s64 = work.join("sealed64");
+    let s16 = work.join("sealed16");
+    seal_store_dir(&plain, &s64, &key, &SealOptions::default()).unwrap();
+    let mut opts16 = SealOptions::default();
+    opts16.object_block_sizes.insert("vectors.bin".to_owned(), 16 * 1024);
+    seal_store_dir(&plain, &s16, &key, &opts16).unwrap();
+
+    let cp = work.join("cp");
+    let c64 = work.join("c64");
+    let c16 = work.join("c16");
+    let q = "query_tok_3 shared_seal_term";
+
+    // Bootstrap caches
+    let _ = excellentdb::cold_search_global_vec(
+        &excellentdb::GlobalCacheBlob::new(LocalBlob::open(&plain), &cp, "p").unwrap(),
+        q,
+        10,
+    )
+    .unwrap();
+    let _ = excellentdb::cold_search_global_vec(
+        &SealedBlob::new(
+            excellentdb::GlobalCacheBlob::new(LocalBlob::open(&s64), &c64, "s64").unwrap(),
+            key.clone(),
+        )
+        .with_coalesce_gap(0),
+        q,
+        10,
+    )
+    .unwrap();
+    let _ = excellentdb::cold_search_global_vec(
+        &SealedBlob::new(
+            excellentdb::GlobalCacheBlob::new(LocalBlob::open(&s16), &c16, "s16").unwrap(),
+            key.clone(),
+        )
+        .with_coalesce_gap(0),
+        q,
+        10,
+    )
+    .unwrap();
+
+    // Steady-state cached queries
+    let (hp, sp) = excellentdb::cold_search_global_vec(
+        &excellentdb::GlobalCacheBlob::new(LocalBlob::open(&plain), &cp, "p").unwrap(),
+        q,
+        10,
+    )
+    .unwrap();
+    let (h64, st64) = excellentdb::cold_search_global_vec(
+        &SealedBlob::new(
+            excellentdb::GlobalCacheBlob::new(LocalBlob::open(&s64), &c64, "s64").unwrap(),
+            key.clone(),
+        )
+        .with_coalesce_gap(0),
+        q,
+        10,
+    )
+    .unwrap();
+    let (h16, st16) = excellentdb::cold_search_global_vec(
+        &SealedBlob::new(
+            excellentdb::GlobalCacheBlob::new(LocalBlob::open(&s16), &c16, "s16").unwrap(),
+            key.clone(),
+        )
+        .with_coalesce_gap(0),
+        q,
+        10,
+    )
+    .unwrap();
+
+    assert!(sp.rounds <= 3);
+    assert!(st64.rounds <= 3);
+    assert!(st16.rounds <= 3);
+    assert_eq!(hp.len(), h64.len());
+    assert_eq!(hp.len(), h16.len());
+    for ((a, b), c) in hp.iter().zip(h64.iter()).zip(h16.iter()) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.id, c.id);
+        assert_eq!(a.score.to_bits(), b.score.to_bits());
+        assert_eq!(a.score.to_bits(), c.score.to_bits());
+    }
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn passage_search_and_verbatim_turn_citations_single_sharded_and_sealed() {
+    let traces = synthetic_traces();
+    let single_dir = fresh_temp_dir("pass-single");
+    let sharded_dir = fresh_temp_dir("pass-sharded");
+
+    excellentdb::ingest(traces.clone().into_iter(), &single_dir, &IngestOptions::default())
+        .expect("single ingest");
+    let shard_opts = ShardOptions {
+        ingest: IngestOptions::default(),
+        shard_bytes: 200,
+        bloom_max_bytes: 4096,
+    };
+    ingest_sharded(traces.clone().into_iter(), &sharded_dir, &shard_opts)
+        .expect("sharded ingest");
+
+    let by_id: std::collections::HashMap<&str, &Trace> =
+        traces.iter().map(|t| (t.id.as_str(), t)).collect();
+    let q = "oauth2_callback_handler PKCE token refresh expiry jitter";
+
+    // Single-segment Store
+    let store = Store::open(&single_dir).expect("open single");
+    let sess_before = store.search(&Query::new(q, Mode::Hybrid, 5)).expect("hyb before");
+    let p2 = store.search_passages(q, 2).expect("pass k=2");
+    let p5 = store.search_passages(q, 5).expect("pass k=5");
+    assert!(!p5.is_empty());
+    assert_eq!(p5[0].doc_id, "trace-oauth");
+    assert_eq!(p2, p5[..p2.len()], "single Store search_passages must be prefix-consistent");
+    let cit = store
+        .resolve_passage_citation(&p5[0])
+        .expect("resolve citation")
+        .expect("citation exists");
+    let orig = by_id[p5[0].doc_id.as_str()];
+    assert!(cit.step_start <= cit.step_end);
+    assert_eq!(cit.num_steps as usize, orig.steps.len());
+    let expected_steps: Vec<String> = orig.steps[cit.step_start as usize..=cit.step_end as usize]
+        .iter()
+        .map(|s| s.text.clone())
+        .collect();
+    assert_eq!(cit.steps, expected_steps, "citation steps must match original trace verbatim");
+    assert_eq!(
+        store.get_steps("trace-oauth").expect("get_steps").unwrap(),
+        orig.steps.iter().map(|s| s.text.clone()).collect::<Vec<_>>()
+    );
+    let (ts0, ts1) = excellentdb::resolve_passage_step_span_from_trace(
+        orig,
+        None,
+        p5[0].start_group,
+        p5[0].end_group,
+    )
+    .expect("trace span");
+    assert!(ts0 <= ts1 && (ts1 as usize) < orig.steps.len());
+    assert_eq!(
+        store.search(&Query::new(q, Mode::Hybrid, 5)).expect("hyb after"),
+        sess_before,
+        "search_passages must not alter Hybrid session ranking"
+    );
+
+    // Multi-shard MultiStore
+    let ms = MultiStore::open(&sharded_dir).expect("open sharded");
+    let ms_p2 = ms.search_passages(q, 2).expect("ms pass k=2");
+    let ms_p5 = ms.search_passages(q, 5).expect("ms pass k=5");
+    assert!(!ms_p5.is_empty());
+    assert_eq!(ms_p5[0].doc_id, "trace-oauth");
+    assert_eq!(ms_p2, ms_p5[..ms_p2.len()], "MultiStore search_passages must be prefix-consistent");
+    let ms_cit = ms
+        .resolve_passage_citation(&ms_p5[0])
+        .expect("ms resolve citation")
+        .expect("ms citation exists");
+    assert_eq!(ms_cit.steps, expected_steps);
+    assert_eq!(ms.get_steps("missing-doc").expect("missing steps"), None);
+
+    #[cfg(feature = "seal")]
+    {
+        use excellentdb::{seal_store_dir, SealOptions, StoreKey};
+        let sealed_dir = fresh_temp_dir("pass-sealed");
+        let key = StoreKey::generate().expect("gen key");
+        let opts = SealOptions {
+            block_size: 4096,
+            part_size: 0,
+            store_id: None,
+            object_block_sizes: std::collections::BTreeMap::new(),
+        };
+        seal_store_dir(&sharded_dir, &sealed_dir, &key, &opts).expect("seal");
+        let sms = MultiStore::open_sealed(&sealed_dir, key).expect("open sealed");
+        let sp5 = sms.search_passages(q, 5).expect("sealed pass k=5");
+        assert_eq!(sp5[0].doc_id, ms_p5[0].doc_id);
+        assert_eq!(sp5[0].start_group, ms_p5[0].start_group);
+        assert_eq!(sp5[0].end_group, ms_p5[0].end_group);
+        let scit = sms
+            .resolve_passage_citation(&sp5[0])
+            .expect("sealed citation")
+            .expect("sealed citation exists");
+        assert_eq!(scit, ms_cit);
+        let _ = fs::remove_dir_all(&sealed_dir);
+    }
+
+    let _ = fs::remove_dir_all(&single_dir);
+    let _ = fs::remove_dir_all(&sharded_dir);
+}
+
+
+#[test]
+fn passage_citation_alignment_exact_with_boilerplate_system_and_tools() {
+    let bp_hdr =
+        "Workspace environment instructions follow standard repository policy checks.";
+    let mut traces = Vec::new();
+    for i in 0..12 {
+        traces.push(Trace {
+            id: format!("bp-doc-{i:02}"),
+            repo: "acme/service".into(),
+            steps: vec![
+                Step {
+                    role: "user".into(),
+                    text: format!("{bp_hdr} Inspect service module component{i} settings."),
+                },
+                Step {
+                    role: "assistant".into(),
+                    text: format!("Checked service module component{i} configuration."),
+                },
+            ],
+        });
+    }
+    let repeated_tool =
+        "{\"status\":\"ok\",\"item\":\"repeated_value\",\"code\":\"retry_loop\"} ".repeat(35);
+    let target_trace = Trace {
+        id: "trace-target".into(),
+        repo: "acme/service".into(),
+        steps: vec![
+            Step {
+                role: "system".into(),
+                text: "You are a helpful coding assistant operating in a sandbox.".into(),
+            },
+            Step {
+                role: "system".into(),
+                text: "<environment_context>cwd=/repo</environment_context>".into(),
+            },
+            Step {
+                role: "system".into(),
+                text: "Message Type: NEW_TASK\nTask name: lease_audit\nPayload: Review lease renewal timeouts carefully.".into(),
+            },
+            Step {
+                role: "user".into(),
+                text: format!("{bp_hdr} Investigate webhook retry backoff and lease expiry."),
+            },
+            Step {
+                role: "system".into(),
+                text: "Script completed\nWall time: 1.2s\nExit code: 0".into(),
+            },
+            Step {
+                role: "assistant".into(),
+                text: repeated_tool,
+            },
+            Step {
+                role: "assistant".into(),
+                text: "Root cause: zirconium_lease_guard skipped exponential backoff renewal during webhook retry storm.".into(),
+            },
+        ],
+    };
+    traces.push(target_trace.clone());
+
+    let bp = excellentdb::scan_boilerplate_traces(&traces);
+    assert!(!bp.is_empty(), "expected populated boilerplate table");
+
+    let single_dir = fresh_temp_dir("pass-r8-single");
+    let sharded_dir = fresh_temp_dir("pass-r8-sharded");
+    excellentdb::ingest(traces.clone().into_iter(), &single_dir, &IngestOptions::default())
+        .expect("single ingest");
+    let shard_opts = ShardOptions {
+        ingest: IngestOptions::default(),
+        shard_bytes: 2048,
+        bloom_max_bytes: 4096,
+    };
+    ingest_sharded(traces.clone().into_iter(), &sharded_dir, &shard_opts)
+        .expect("sharded ingest");
+
+    let q = "zirconium_lease_guard exponential backoff webhook retry storm";
+    let store = Store::open(&single_dir).expect("open single");
+    let sess_before = store.search(&Query::new(q, Mode::Hybrid, 5)).expect("hyb before");
+    let hits = store.search_passages(q, 5).expect("single search_passages");
+    assert_eq!(hits[0].doc_id, "trace-target");
+    let (oracle_lo, oracle_hi) = excellentdb::resolve_passage_step_span_from_trace(
+        &target_trace,
+        Some(&bp),
+        hits[0].start_group,
+        hits[0].end_group,
+    )
+    .expect("oracle span");
+    let expected_steps: Vec<String> = target_trace.steps[oracle_lo as usize..=oracle_hi as usize]
+        .iter()
+        .map(|s| s.text.clone())
+        .collect();
+    let cit = store
+        .resolve_passage_citation(&hits[0])
+        .expect("single resolve")
+        .expect("single citation");
+    assert_eq!((cit.step_start, cit.step_end), (oracle_lo, oracle_hi));
+    assert_eq!(cit.steps, expected_steps);
+    assert_eq!(
+        store.search(&Query::new(q, Mode::Hybrid, 5)).expect("hyb after"),
+        sess_before
+    );
+
+    let ms = MultiStore::open(&sharded_dir).expect("open sharded");
+    let ms_hits = ms.search_passages(q, 5).expect("ms search_passages");
+    assert_eq!(ms_hits[0].doc_id, "trace-target");
+    let ms_cit = ms
+        .resolve_passage_citation(&ms_hits[0])
+        .expect("ms resolve")
+        .expect("ms citation");
+    assert_eq!((ms_cit.step_start, ms_cit.step_end), (oracle_lo, oracle_hi));
+    assert_eq!(ms_cit.steps, expected_steps);
+
+    #[cfg(feature = "seal")]
+    {
+        use excellentdb::{seal_store_dir, SealOptions, StoreKey};
+        let sealed_dir = fresh_temp_dir("pass-r8-sealed");
+        let key = StoreKey::generate().expect("gen key");
+        let opts = SealOptions {
+            block_size: 4096,
+            part_size: 0,
+            store_id: None,
+            object_block_sizes: std::collections::BTreeMap::new(),
+        };
+        seal_store_dir(&sharded_dir, &sealed_dir, &key, &opts).expect("seal");
+        let sms = MultiStore::open_sealed(&sealed_dir, key).expect("open sealed");
+        let sh = sms.search_passages(q, 5).expect("sealed search_passages");
+        let scit = sms
+            .resolve_passage_citation(&sh[0])
+            .expect("sealed resolve")
+            .expect("sealed citation");
+        assert_eq!(scit, ms_cit);
+        let _ = fs::remove_dir_all(&sealed_dir);
+    }
+
+    let _ = fs::remove_dir_all(&single_dir);
+    let _ = fs::remove_dir_all(&sharded_dir);
+}
+
+#[test]
+fn dense_ivf_warm_cold_parity_and_hybrid() {
+    use excellentdb::ivf::{build_dense_ivf_deduped, DenseIvfBuildOptions};
+    use excellentdb::{cold_search_dense, cold_search_dense_with_nprobe, DENSE_IVF_FILE};
+
+    let dir = fresh_temp_dir("dense-ivf-e2e");
+    let traces: Vec<Trace> = (0..40)
+        .map(|i| Trace {
+            id: format!("doc-{i:03}"),
+            repo: "org/repo".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: format!(
+                    "session topic_{} investigating module_{} deployment bug",
+                    i % 8,
+                    i
+                ),
+            }],
+        })
+        .collect();
+    excellentdb::ingest(traces.into_iter(), &dir, &IngestOptions::default()).expect("ingest");
+
+    // Build a deterministic 768-dim dense_ivf.bin aligned to store doc_ids.
+    let dim = 768usize;
+    let mut state = 0x2026_1230_0001_CAFEu64;
+    let mut next_f = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (((z as f64) / (u64::MAX as f64)) * 2.0 - 1.0) as f32
+    };
+    let mut uvecs = Vec::with_capacity(40 * dim);
+    for _ in 0..40 {
+        let mut v = vec![0.0f32; dim];
+        let mut n2 = 0.0f32;
+        for x in &mut v {
+            let r = next_f();
+            *x = r;
+            n2 += r * r;
+        }
+        let inv = 1.0 / n2.sqrt();
+        for x in &mut v {
+            *x *= inv;
+        }
+        uvecs.extend_from_slice(&v);
+    }
+    let chunk_docs: Vec<u32> = (0..40).collect();
+    let chunk_uids: Vec<u32> = (0..40).collect();
+    let opts = DenseIvfBuildOptions {
+        num_clusters: Some(4),
+        kmeans_iters: 6,
+        ..Default::default()
+    };
+    let ivf_bytes = build_dense_ivf_deduped(dim, &uvecs, &chunk_docs, &chunk_uids, &opts)
+        .expect("build_dense_ivf_deduped");
+    fs::write(dir.join(DENSE_IVF_FILE), &ivf_bytes).expect("write dense_ivf.bin");
+
+    let store = Store::open(&dir).expect("open store");
+    let stats = store.stats().expect("stats");
+    assert!(
+        stats.files.iter().any(|(name, sz)| name == DENSE_IVF_FILE && *sz > 0),
+        "stats should include dense_ivf.bin"
+    );
+
+    let qvec = &uvecs[13 * dim..14 * dim];
+    let warm = store.search_dense(qvec, 10).expect("warm dense");
+    assert_eq!(warm[0].id, "doc-013");
+
+    let blob = LocalBlob::open(&dir);
+    let (cold, cstats) = cold_search_dense(&blob, qvec, 10).expect("cold dense");
+    assert!(cstats.rounds <= 2, "cold rounds {} > 2", cstats.rounds);
+    assert_eq!(warm.len(), cold.len());
+    for (w, c) in warm.iter().zip(cold.iter()) {
+        assert_eq!(w.id, c.id);
+        assert_eq!(w.score.to_bits(), c.score.to_bits());
+    }
+
+    let (cold_np2, cstats2) =
+        cold_search_dense_with_nprobe(&blob, qvec, 10, Some(2)).expect("cold np2");
+    assert!(cstats2.rounds <= 2, "cold np2 rounds {} > 2", cstats2.rounds);
+    assert!(cstats2.gets <= 4, "expected coalesced gets <= 4, got {}", cstats2.gets);
+    let warm_np2 = store.search_dense_with_nprobe(qvec, 10, Some(2)).expect("warm np2");
+    assert_eq!(warm_np2, cold_np2);
+
+    let hyb = store
+        .search_dense_hybrid("module_13 deployment bug", qvec, 5)
+        .expect("dense hybrid");
+    assert_eq!(hyb[0].id, "doc-013");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_query_parity_single_and_sharded() {
+    use excellentdb::{fuse_multi_query_hits, MultiQueryFusion, MultiQueryOptions};
+
+    let mut traces = Vec::new();
+    let topics = [
+        ("alpha", "oauth token refresh rotation pkce browser callback handler"),
+        ("beta", "database migration advisory lock postgres concurrent pod startup"),
+        ("gamma", "stripe webhook signature verification invoice billing retry"),
+        ("delta", "macos notarization staple codesign dmg release pipeline"),
+        ("epsilon", "docker container orphan cleanup watchdog timeout signal"),
+        ("zeta", "sqlite schema discovery confinement journal audit receipt"),
+        ("eta", "kubernetes deployment worker concurrency autoscaler metrics"),
+        ("theta", "typescript symlink pnpm import resolver module boundary"),
+    ];
+    for (i, (tag, words)) in topics.iter().enumerate() {
+        traces.push(Trace {
+            id: format!("mq-{tag}-{i}"),
+            repo: format!("org/{tag}"),
+            steps: vec![
+                Step {
+                    role: "user".into(),
+                    text: format!("Help debug {words} inside our production service."),
+                },
+                Step {
+                    role: "assistant".into(),
+                    text: format!(
+                        "Inspected {words} and fixed the edge case with regression tests passing cleanly."
+                    ),
+                },
+            ],
+        });
+    }
+    // Add a few noise docs so rankings and fusion scores are non-trivial.
+    for i in 0..16 {
+        traces.push(Trace {
+            id: format!("mq-noise-{i:02}"),
+            repo: "org/misc".into(),
+            steps: vec![
+                Step {
+                    role: "user".into(),
+                    text: format!(
+                        "General maintenance task {i} checking oauth logs database retry billing deploy."
+                    ),
+                },
+                Step {
+                    role: "assistant".into(),
+                    text: format!("Completed routine maintenance item {i} without code changes."),
+                },
+            ],
+        });
+    }
+
+    let single_dir = fresh_temp_dir("mq-parity-single");
+    let sharded_dir = fresh_temp_dir("mq-parity-sharded");
+    excellentdb::ingest(traces.clone().into_iter(), &single_dir, &IngestOptions::default())
+        .expect("single ingest");
+    let shard_opts = ShardOptions {
+        ingest: IngestOptions::default(),
+        shard_bytes: 600,
+        bloom_max_bytes: 4096,
+    };
+    ingest_sharded(traces.into_iter(), &sharded_dir, &shard_opts).expect("sharded ingest");
+
+    let queries = [
+        "how do we handle login token rotation and renewal",
+        "oauth browser callback pkce handler refresh",
+        "session expiry renewal token rotation",
+        "database advisory lock concurrent migration startup",
+        "postgres pod migration lock race condition",
+    ];
+
+    let store = Store::open(&single_dir).expect("open single");
+    let ms = MultiStore::open(&sharded_dir).expect("open sharded");
+
+    for mode in [Mode::Keyword, Mode::Vector, Mode::Hybrid] {
+        // 1. Exact single-query parity.
+        let opts1 = MultiQueryOptions {
+            mode,
+            k: 10,
+            needle_gate: false,
+            ..MultiQueryOptions::default()
+        };
+        let q1 = [queries[0]];
+        assert_eq!(
+            store.search_multi_query(&q1, &opts1).expect("single mq1"),
+            store.search(&Query::new(queries[0], mode, 10)).expect("single q1"),
+            "Store 1-query parity failed for {mode:?}"
+        );
+        assert_eq!(
+            ms.search_multi_query(&q1, &opts1).expect("ms mq1"),
+            ms.search(&Query::new(queries[0], mode, 10)).expect("ms q1"),
+            "MultiStore 1-query parity failed for {mode:?}"
+        );
+
+        // 2. Exact 5-query batched parity vs 5 independent searches + fuse_multi_query_hits.
+        for fusion in [
+            MultiQueryFusion::Rrf,
+            MultiQueryFusion::CombMnz,
+            MultiQueryFusion::Calibrated,
+        ] {
+            let weights = vec![1.5, 1.0, 0.8, 1.0, 0.9];
+            let opts = MultiQueryOptions {
+                mode,
+                k: 8,
+                weights: weights.clone(),
+                fusion,
+                rrf_k: 20.0,
+                needle_gate: false,
+                sub_k: 100,
+            };
+
+            let single_manual: Vec<Vec<excellentdb::Hit>> = queries
+                .iter()
+                .map(|&q| store.search(&Query::new(q, mode, 100)).expect("ind single"))
+                .collect();
+            let expected_s = fuse_multi_query_hits(&single_manual, &weights, fusion, 20.0, 8);
+            let actual_s = store.search_multi_query(&queries, &opts).expect("batched single");
+            assert_eq!(
+                actual_s.iter().map(|h| &h.id).collect::<Vec<_>>(),
+                expected_s.iter().map(|h| &h.id).collect::<Vec<_>>(),
+                "Store 5q ID parity failed for mode={mode:?} fusion={fusion:?}"
+            );
+            for (a, e) in actual_s.iter().zip(expected_s.iter()) {
+                assert!(
+                    (a.score - e.score).abs() < 1e-4,
+                    "Store score mismatch for mode={mode:?} fusion={fusion:?}: {} vs {}",
+                    a.score,
+                    e.score
+                );
+            }
+
+            let ms_manual: Vec<Vec<excellentdb::Hit>> = queries
+                .iter()
+                .map(|&q| ms.search(&Query::new(q, mode, 100)).expect("ind ms"))
+                .collect();
+            let expected_m = fuse_multi_query_hits(&ms_manual, &weights, fusion, 20.0, 8);
+            let actual_m = ms.search_multi_query(&queries, &opts).expect("batched ms");
+            assert_eq!(
+                actual_m.iter().map(|h| &h.id).collect::<Vec<_>>(),
+                expected_m.iter().map(|h| &h.id).collect::<Vec<_>>(),
+                "MultiStore 5q ID parity failed for mode={mode:?} fusion={fusion:?}"
+            );
+            for (a, e) in actual_m.iter().zip(expected_m.iter()) {
+                assert!(
+                    (a.score - e.score).abs() < 1e-4,
+                    "MultiStore score mismatch for mode={mode:?} fusion={fusion:?}: {} vs {}",
+                    a.score,
+                    e.score
+                );
+            }
+        }
+    }
+
+    // 3. Structural needle gate short-circuits to queries[0] when enabled.
+    let needle_qs = [
+        "src/oauth_handler.rs exact_symbol_alpha",
+        "database advisory lock concurrent migration startup",
+    ];
+    let gated = MultiQueryOptions {
+        mode: Mode::Hybrid,
+        k: 5,
+        needle_gate: true,
+        ..MultiQueryOptions::default()
+    };
+    assert_eq!(
+        ms.search_multi_query(&needle_qs, &gated).expect("gated"),
+        ms.search(&Query::new(needle_qs[0], Mode::Hybrid, 5))
+            .expect("single needle")
+    );
+
+    let _ = fs::remove_dir_all(&single_dir);
+    let _ = fs::remove_dir_all(&sharded_dir);
+}
+
+#[test]
+fn multi_query_passage_batch_split_over_64_terms() {
+    use excellentdb::{fuse_multi_query_hits, MultiQueryFusion, MultiQueryOptions};
+
+    let mut vocab = Vec::new();
+    for i in 0..80 {
+        vocab.push(format!("phenomenon{i:02}x"));
+    }
+    let traces: Vec<Trace> = (0..10)
+        .map(|d| Trace {
+            id: format!("split-doc-{d}"),
+            repo: "org/split".into(),
+            steps: vec![
+                Step {
+                    role: "user".into(),
+                    text: format!("Investigate {} and {}.", vocab[d * 8], vocab[d * 8 + 1]),
+                },
+                Step {
+                    role: "assistant".into(),
+                    text: format!(
+                        "Analyzed {} {} {} {} {} {}.",
+                        vocab[d * 8 + 2],
+                        vocab[d * 8 + 3],
+                        vocab[d * 8 + 4],
+                        vocab[d * 8 + 5],
+                        vocab[d * 8 + 6],
+                        vocab[d * 8 + 7]
+                    ),
+                },
+            ],
+        })
+        .collect();
+    let dir = fresh_temp_dir("mq-split-64");
+    excellentdb::ingest(traces.into_iter(), &dir, &IngestOptions::default()).expect("ingest");
+    let store = Store::open(&dir).expect("open");
+
+    let q0 = vocab[0..20].join(" ");
+    let q1 = vocab[20..40].join(" ");
+    let q2 = vocab[40..60].join(" ");
+    let q3 = vocab[60..80].join(" ");
+    let qs = [q0.as_str(), q1.as_str(), q2.as_str(), q3.as_str()];
+    let opts = MultiQueryOptions {
+        mode: Mode::Hybrid,
+        k: 10,
+        fusion: MultiQueryFusion::Rrf,
+        rrf_k: 20.0,
+        needle_gate: false,
+        sub_k: 100,
+        ..MultiQueryOptions::default()
+    };
+    let manual: Vec<Vec<excellentdb::Hit>> = qs
+        .iter()
+        .map(|&q| store.search(&Query::new(q, Mode::Hybrid, 100)).expect("ind"))
+        .collect();
+    let expected = fuse_multi_query_hits(&manual, &[], MultiQueryFusion::Rrf, 20.0, 10);
+    let actual = store.search_multi_query(&qs, &opts).expect("batched split");
+    assert_eq!(
+        actual.iter().map(|h| &h.id).collect::<Vec<_>>(),
+        expected.iter().map(|h| &h.id).collect::<Vec<_>>()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cold_vec_v12_streaming_ingest_roundtrip() {
+    let work = fresh_temp_dir("cold_vec_v12_stream");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).unwrap();
+
+    let mut lines = Vec::new();
+    for i in 0..75usize {
+        lines.push(format!(
+            r#"{{"id":"str-{i:03}","repo":"org/repo","steps":[{{"r":"user","t":"streaming v12 block {i} token_{}"}},{{"r":"assistant","t":"verified streaming block entry_{i:03} topic_{}"}}]}}"#,
+            i % 9,
+            i % 5
+        ));
+    }
+    let jsonl = lines.join("\n");
+    let store_dir = work.join("store");
+    let sc_path = work.join("s0.sc");
+    let bp = excellentdb::scan_boilerplate_reader(Cursor::new(jsonl.as_bytes())).unwrap();
+    let shard_opts = ShardOptions {
+        ingest: IngestOptions {
+            boilerplate: Some(Arc::new(bp)),
+            ..IngestOptions::default()
+        },
+        ..ShardOptions::default()
+    };
+    excellentdb::ingest_reader_single_shard(
+        Cursor::new(jsonl.as_bytes()),
+        &store_dir,
+        "shard-0001",
+        &sc_path,
+        &shard_opts,
+    )
+    .unwrap();
+
+    let vb = fs::read(store_dir.join(excellentdb::VECTORS_FILE)).unwrap();
+    assert_eq!(excellentdb::decode_vectors_version(&vb).unwrap(), excellentdb::VECTORS_VERSION_BLOCKED);
+    let (hdr, dir) = excellentdb::decode_vectors_dir(&vb).unwrap();
+    assert_eq!(hdr.block_docs, excellentdb::DEFAULT_VEC_BLOCK_DOCS);
+    assert!(!dir.is_empty());
+
+    let decoded = excellentdb::decode_vectors(&vb).unwrap();
+    let v11 = excellentdb::encode_vectors_v11(
+        decoded.num_vecs,
+        decoded.dim,
+        &decoded.trigram_idf,
+        &decoded.vec_doc_ids,
+        &decoded.scales,
+        &decoded.vectors_i4,
+    )
+    .unwrap();
+    let re = excellentdb::decode_vectors(&v11).unwrap();
+    assert_eq!(decoded.num_vecs, re.num_vecs);
+    assert_eq!(decoded.dim, re.dim);
+    assert_eq!(decoded.trigram_idf, re.trigram_idf);
+    assert_eq!(decoded.vec_doc_ids, re.vec_doc_ids);
+    assert_eq!(decoded.scales, re.scales);
+    assert_eq!(decoded.vectors_i4, re.vectors_i4);
+
+    let s = Store::open(&store_dir).unwrap();
+    assert!(s.get("str-000").unwrap().unwrap().contains("streaming v12 block 0"));
+    assert!(s.get("str-074").unwrap().unwrap().contains("streaming v12 block 74"));
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn cold_vec_v12_corruption_and_bounds_rejected() {
+    let dim = 32u32;
+    let doc_ids: Vec<u32> = (0..10u32).collect();
+    let tri = vec![1.0f32; 8];
+    let scales = vec![0.5f32; doc_ids.len()];
+    let vi4 = vec![0x12u8; doc_ids.len() * (dim as usize / 2)];
+    let mut valid = excellentdb::encode_vectors_blocked(
+        doc_ids.len() as u32,
+        dim,
+        &tri,
+        &doc_ids,
+        &scales,
+        &vi4,
+        4,
+    )
+    .unwrap();
+    assert!(excellentdb::decode_vectors(&valid).is_ok());
+
+    assert!(excellentdb::decode_vectors(&valid[..10]).is_err());
+    valid[4..8].copy_from_slice(&99u32.to_le_bytes());
+    assert!(excellentdb::decode_vectors_version(&valid).is_err());
+}
+
+#[test]
+fn session_cards_lossless_verbatim_citations_and_bridge_rescue() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    // Target trace uses low-level jargon; sidecar card uses plain-language description.
+    let target_id = "card-target-zephyr";
+    let target_trace = Trace {
+        id: target_id.into(),
+        repo: "acme/core".into(),
+        steps: vec![
+            Step {
+                role: "user".into(),
+                text: "Fix SIGSEGV inside ringbuf_alloc_slot under wraparound.".into(),
+            },
+            Step {
+                role: "assistant".into(),
+                text: "Patched head_idx CAS loop in ringbuf_alloc_slot and verified zero faults."
+                    .into(),
+            },
+        ],
+    };
+    let mut traces = vec![target_trace.clone()];
+    for i in 0..12 {
+        traces.push(Trace {
+            id: format!("card-dist-{i:02}"),
+            repo: "acme/core".into(),
+            steps: vec![
+                Step {
+                    role: "user".into(),
+                    text: format!("Routine task {i} reviewing telemetry buffers and metrics."),
+                },
+                Step {
+                    role: "assistant".into(),
+                    text: format!("Updated dashboard counters for module {i} and ran tests."),
+                },
+            ],
+        });
+    }
+
+    let card_sentinel = "SYNTHETIC_CARD_ONLY_MARKER_9911";
+    let mut cards = HashMap::new();
+    cards.insert(
+        target_id.to_owned(),
+        format!(
+            "Prevented memory crash during circular queue overflow when pointers wrapped around using atomic compare-and-swap synchronization. {card_sentinel}"
+        ),
+    );
+
+    let ctrl_dir = fresh_temp_dir("cards-ctrl");
+    let card_dir = fresh_temp_dir("cards-with");
+    let card_sharded_dir = fresh_temp_dir("cards-sharded");
+
+    excellentdb::ingest(traces.clone().into_iter(), &ctrl_dir, &IngestOptions::default())
+        .expect("ctrl ingest");
+    let card_opts = IngestOptions {
+        session_cards: Some(Arc::new(cards)),
+        ..IngestOptions::default()
+    };
+    excellentdb::ingest(traces.clone().into_iter(), &card_dir, &card_opts).expect("card ingest");
+    ingest_sharded(
+        traces.clone().into_iter(),
+        &card_sharded_dir,
+        &ShardOptions {
+            ingest: card_opts,
+            shard_bytes: 500,
+            bloom_max_bytes: 4096,
+        },
+    )
+    .expect("card sharded ingest");
+
+    // 1. docs.bin must be 100% byte-identical and get/get_steps lossless.
+    let ctrl_docs = fs::read(ctrl_dir.join("docs.bin")).expect("read ctrl docs.bin");
+    let card_docs = fs::read(card_dir.join("docs.bin")).expect("read card docs.bin");
+    assert_eq!(ctrl_docs, card_docs, "sidecar cards must not alter docs.bin bytes");
+
+    let s_ctrl = Store::open(&ctrl_dir).expect("open ctrl");
+    let s_card = Store::open(&card_dir).expect("open card");
+    let ms_card = MultiStore::open(&card_sharded_dir).expect("open sharded card");
+    for t in &traces {
+        assert_eq!(
+            s_card.get(&t.id).expect("get card"),
+            s_ctrl.get(&t.id).expect("get ctrl")
+        );
+        assert_eq!(
+            s_card.get_steps(&t.id).expect("steps card"),
+            s_ctrl.get_steps(&t.id).expect("steps ctrl")
+        );
+        assert_eq!(
+            ms_card.get_steps(&t.id).expect("ms steps card"),
+            s_ctrl.get_steps(&t.id).expect("steps ctrl")
+        );
+    }
+
+    // 2. Plain-language query bridged by card ranks target #1 across Hybrid/KW.
+    let q_plain = "circular queue overflow memory crash atomic compare-and-swap";
+    let ctrl_hits = s_ctrl.search(&Query::new(q_plain, Mode::Hybrid, 5)).expect("ctrl q");
+    let card_hits = s_card.search(&Query::new(q_plain, Mode::Hybrid, 5)).expect("card q");
+    assert_eq!(card_hits[0].id, target_id, "card should rescue target to rank #1");
+    assert_ne!(
+        ctrl_hits.first().map(|h| h.id.as_str()),
+        Some(target_id),
+        "control should miss jargon-only target on plain-language query"
+    );
+
+    // 3a. Pure card-only query: search_passages must NEVER leak synthetic card groups.
+    let pure_phits = s_card.search_passages(q_plain, 5).expect("pure card search_passages");
+    for ph in &pure_phits {
+        assert_ne!(ph.doc_id, target_id, "pure card-only query must not fabricate a passage hit");
+    }
+
+    // 3b. Verbatim passage citation safety on a bridging query sharing a real trace term:
+    //     search rescues target to #1, and citation resolves strictly verbatim original steps!
+    let q_bridge = "circular queue overflow memory crash wraparound";
+    let bridge_hits = s_card.search(&Query::new(q_bridge, Mode::Hybrid, 5)).expect("bridge search");
+    assert_eq!(bridge_hits[0].id, target_id);
+    let phits = s_card.search_passages(q_bridge, 5).expect("card search_passages");
+    assert!(!phits.is_empty());
+    assert_eq!(phits[0].doc_id, target_id);
+    let cit = s_card
+        .resolve_passage_citation(&phits[0])
+        .expect("card resolve")
+        .expect("citation present");
+    assert_eq!(cit.num_steps as usize, target_trace.steps.len());
+    for step in &cit.steps {
+        assert!(!step.contains(card_sentinel), "card marker leaked into citation");
+        assert!(
+            target_trace.steps.iter().any(|os| &os.text == step),
+            "cited step must exist verbatim in original trace"
+        );
+    }
+    let ms_phits = ms_card.search_passages(q_bridge, 5).expect("ms card passages");
+    assert!(!ms_phits.is_empty());
+    let ms_cit = ms_card
+        .resolve_passage_citation(&ms_phits[0])
+        .expect("ms card resolve")
+        .expect("ms citation present");
+    assert_eq!(ms_cit.steps, cit.steps);
+
+    let _ = fs::remove_dir_all(&ctrl_dir);
+    let _ = fs::remove_dir_all(&card_dir);
+    let _ = fs::remove_dir_all(&card_sharded_dir);
+}
+
+#[test]
+fn cli_cards_and_multi_query_roundtrip() {
+    use std::process::Command;
+
+    let tmp = fresh_temp_dir("cli-trackb");
+    let input_path = tmp.join("traces.jsonl");
+    let cards_path = tmp.join("cards.jsonl");
+    let q_path = tmp.join("queries.jsonl");
+    let out_path = tmp.join("q_out.json");
+    let store_dir = tmp.join("store");
+
+    let lines = [
+        r#"{"id":"d1","repo":"r/a","steps":[{"r":"user","t":"debug ringbuf_alloc_slot segfault"},{"r":"assistant","t":"fixed CAS wraparound"}]}"#,
+        r#"{"id":"d2","repo":"r/b","steps":[{"r":"user","t":"update readme badge"},{"r":"assistant","t":"updated markdown"}]}"#,
+    ];
+    fs::write(&input_path, lines.join("\n") + "\n").expect("write traces");
+    fs::write(
+        &cards_path,
+        r#"{"id":"d1","card":"circular queue overflow memory crash atomic synchronization"}"#,
+    )
+    .expect("write cards");
+    fs::write(
+        &q_path,
+        r#"{"qid":0,"split":"tune","q":"circular queue overflow","rewrites":["memory crash atomic synchronization","ringbuf_alloc_slot"]}"#,
+    )
+    .expect("write queries");
+
+    let bin = env!("CARGO_BIN_EXE_excellentdb");
+    let ing = Command::new(bin)
+        .args([
+            "ingest",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--cards",
+            cards_path.to_str().unwrap(),
+            "--shard-bytes",
+            "0",
+        ])
+        .output()
+        .expect("run ingest");
+    assert!(ing.status.success(), "ingest stderr: {}", String::from_utf8_lossy(&ing.stderr));
+
+    let srch = Command::new(bin)
+        .args([
+            "search",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--q",
+            "circular queue overflow",
+            "--multi-query",
+            "memory crash atomic synchronization",
+            "--fusion",
+            "calibrated",
+            "--json",
+        ])
+        .output()
+        .expect("run search");
+    assert!(srch.status.success(), "search stderr: {}", String::from_utf8_lossy(&srch.stderr));
+    let sj: serde_json::Value = serde_json::from_slice(&srch.stdout).expect("parse search json");
+    assert_eq!(sj["fusion"], "calibrated");
+    assert_eq!(sj["num_queries"], 2);
+    assert_eq!(sj["ids"][0], "d1");
+
+    let qry = Command::new(bin)
+        .args([
+            "query",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--queries",
+            q_path.to_str().unwrap(),
+            "--split",
+            "tune",
+            "--mode",
+            "hybrid",
+            "--multi-query",
+            "--fusion",
+            "rrf",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run query");
+    assert!(qry.status.success(), "query stderr: {}", String::from_utf8_lossy(&qry.stderr));
+    let qj: serde_json::Value =
+        serde_json::from_slice(&fs::read(&out_path).expect("read out")).expect("parse query json");
+    assert_eq!(qj["results"][0]["ids"][0], "d1");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn multi_query_dense_ivf_sharded_and_single_fusion_parity_and_needle_gate() {
+    use excellentdb::ivf::{build_dense_ivf_deduped, DenseIvfBuildOptions};
+    use excellentdb::{
+        DenseFusionMode, DenseFusionOptions, MultiQueryFusion, MultiQueryOptions, DENSE_IVF_FILE,
+    };
+
+    let tmp = fresh_temp_dir("stage4a_dense_mq");
+    let single_dir = tmp.join("single");
+    let sharded_dir = tmp.join("sharded");
+
+    // 16 synthetic traces across multiple topics, including a semantic-paraphrase target ("s-sem")
+    // and an exact-needle target ("s-needle").
+    let mut traces = Vec::new();
+    for i in 0..14 {
+        traces.push(Trace {
+            id: format!("s-bg-{i:02}"),
+            repo: format!("acme/svc-{}", i % 3),
+            steps: vec![
+                Step {
+                    role: "user".into(),
+                    text: format!(
+                        "Investigate background queue metrics and worker shard {} latency report {i}",
+                        i % 4
+                    ),
+                },
+                Step {
+                    role: "assistant".into(),
+                    text: format!("Reviewed telemetry histograms for worker shard {} iteration {i}.", i % 4),
+                },
+            ],
+        });
+    }
+    traces.push(Trace {
+        id: "s-sem".into(),
+        repo: "acme/auth".into(),
+        steps: vec![
+            Step {
+                role: "user".into(),
+                text: "Rotate ephemeral signing credentials before the gateway lease expires".into(),
+            },
+            Step {
+                role: "assistant".into(),
+                text: "Updated the key rotation daemon to refresh short-lived certificates smoothly.".into(),
+            },
+        ],
+    });
+    traces.push(Trace {
+        id: "s-needle".into(),
+        repo: "acme/core".into(),
+        steps: vec![
+            Step {
+                role: "user".into(),
+                text: "Fix src/engine/ringbuf_slot_alloc.rs error[E0502] borrow conflict".into(),
+            },
+            Step {
+                role: "assistant".into(),
+                text: "Split mutable borrow in ringbuf_slot_alloc.rs line 84.".into(),
+            },
+        ],
+    });
+
+    excellentdb::ingest(traces.clone().into_iter(), &single_dir, &IngestOptions::default())
+        .expect("single ingest");
+    let shard_opts = ShardOptions {
+        ingest: IngestOptions::default(),
+        shard_bytes: 900,
+        bloom_max_bytes: 2048,
+    };
+    let sstats =
+        ingest_sharded(traces.clone().into_iter(), &sharded_dir, &shard_opts).expect("sharded");
+    assert!(sstats.shards >= 2, "expected >= 2 shards, got {}", sstats.shards);
+
+    // Baseline single-query search BEFORE writing dense_ivf.bin
+    let base_single = MultiStore::open(&single_dir)
+        .unwrap()
+        .search(&Query::new("credential renewal", Mode::Hybrid, 5))
+        .unwrap();
+    let base_sharded = MultiStore::open(&sharded_dir)
+        .unwrap()
+        .search(&Query::new("credential renewal", Mode::Hybrid, 5))
+        .unwrap();
+
+    // Verify graceful fallback when dense_ivf.bin is absent
+    let dim = 64usize;
+    let mut q_sem = vec![0.0f32; dim];
+    q_sem[0] = 0.96;
+    q_sem[1] = 0.28;
+    let fallback_hits = MultiStore::open(&sharded_dir)
+        .unwrap()
+        .search_hybrid_with_dense(
+            &Query::new("credential renewal", Mode::Hybrid, 5),
+            &q_sem,
+            &DenseFusionOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(fallback_hits, base_sharded);
+
+    // Build deterministic unit vectors aligned with each store's global doc order (0..16)
+    let make_dense_blob = |doc_ids: &[String]| -> Vec<u8> {
+        let mut uvecs = Vec::with_capacity(doc_ids.len() * dim);
+        let mut doc_idxs = Vec::with_capacity(doc_ids.len());
+        let mut uids = Vec::with_capacity(doc_ids.len());
+        for (di, id) in doc_ids.iter().enumerate() {
+            let mut v = vec![0.0f32; dim];
+            if id == "s-sem" {
+                v[0] = 0.96;
+                v[1] = 0.28;
+            } else if id == "s-needle" {
+                v[2] = 0.95;
+                v[3] = 0.31225;
+            } else {
+                let slot = 4 + (di % (dim - 4));
+                v[slot] = 1.0;
+            }
+            uvecs.extend_from_slice(&v);
+            doc_idxs.push(di as u32);
+            uids.push(di as u32);
+        }
+        let ivf_opts = DenseIvfBuildOptions {
+            num_clusters: Some(4),
+            ..Default::default()
+        };
+        build_dense_ivf_deduped(dim, &uvecs, &doc_idxs, &uids, &ivf_opts).expect("build dense ivf")
+    };
+
+    let ordered_ids: Vec<String> = traces.iter().map(|t| t.id.clone()).collect();
+    let blob = make_dense_blob(&ordered_ids);
+    fs::write(single_dir.join(DENSE_IVF_FILE), &blob).unwrap();
+    fs::write(sharded_dir.join(DENSE_IVF_FILE), &blob).unwrap();
+
+    for (label, dir, expected_base) in [
+        ("single", &single_dir, &base_single),
+        ("sharded", &sharded_dir, &base_sharded),
+    ] {
+        let ms = MultiStore::open(dir).unwrap();
+
+        // 1. Flags-off single-query parity (0 diffs even when dense_ivf.bin is present)
+        let after_base = ms
+            .search(&Query::new("credential renewal", Mode::Hybrid, 5))
+            .unwrap();
+        assert_eq!(&after_base, expected_base, "{label}: flags-off single-query changed");
+
+        // 2. Pure dense IVF search finds s-sem at rank 1
+        let d_hits = ms.search_dense(&q_sem, 5).unwrap();
+        assert_eq!(d_hits[0].id, "s-sem", "{label}: search_dense missed s-sem");
+
+        // 3. Single-query + dense AND multi-query + dense rescue s-sem across all 3 fusion modes
+        let mq = ["token expiry refresh", "gateway certificate rollover", "lease renewal"];
+        let mq_opts = MultiQueryOptions {
+            mode: Mode::Hybrid,
+            k: 5,
+            fusion: MultiQueryFusion::Calibrated,
+            rrf_k: 20.0,
+            ..Default::default()
+        };
+        for fmode in [
+            DenseFusionMode::Rrf,
+            DenseFusionMode::MarginGatedRrf,
+            DenseFusionMode::Calibrated,
+        ] {
+            let dopts = DenseFusionOptions {
+                mode: fmode,
+                dense_weight: 0.65,
+                ..Default::default()
+            };
+            let h1 = ms
+                .search_hybrid_with_dense(
+                    &Query::new("token expiry refresh", Mode::Hybrid, 5),
+                    &q_sem,
+                    &dopts,
+                )
+                .unwrap();
+            assert_eq!(h1[0].id, "s-sem", "{label} {fmode:?}: hybrid+dense missed s-sem");
+
+            let hm = ms
+                .search_multi_query_with_dense(&mq, &mq_opts, Some(&q_sem), &dopts)
+                .unwrap();
+            assert_eq!(hm[0].id, "s-sem", "{label} {fmode:?}: mq+dense missed s-sem");
+        }
+
+        // 4. Needle-gate protects structural needle query against an adversarial dense vector
+        let needle_q = "src/engine/ringbuf_slot_alloc.rs error[E0502]";
+        let lex_needle = ms.search(&Query::new(needle_q, Mode::Hybrid, 5)).unwrap();
+        assert_eq!(lex_needle[0].id, "s-needle");
+        let gated_needle = ms
+            .search_hybrid_with_dense(
+                &Query::new(needle_q, Mode::Hybrid, 5),
+                &q_sem, // adversarial vector pointing to s-sem!
+                &DenseFusionOptions {
+                    dense_weight: 5.0,
+                    needle_gate: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            gated_needle, lex_needle,
+            "{label}: needle_gate failed to preserve exact-needle lexical hits"
+        );
+
+        // 5. search_passages_for_hits parity + verbatim citation resolution
+        let p_direct = ms.search_passages("key rotation daemon", 5).unwrap();
+        let sess_hits = ms
+            .search(&Query::new("key rotation daemon", Mode::Hybrid, 100))
+            .unwrap();
+        let p_for_hits = ms
+            .search_passages_for_hits("key rotation daemon", &sess_hits, 5)
+            .unwrap();
+        assert_eq!(p_direct, p_for_hits, "{label}: search_passages_for_hits parity mismatch");
+        if let Some(top_p) = p_for_hits.first() {
+            let cit = ms.resolve_passage_citation(top_p).unwrap().expect("citation");
+            assert_eq!(cit.doc_id, top_p.doc_id);
+            assert!(!cit.steps.is_empty());
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_search_and_query_dense_ivf_multi_query() {
+    use std::process::Command;
+    use excellentdb::ivf::{build_dense_ivf_deduped, DenseIvfBuildOptions};
+    use excellentdb::DENSE_IVF_FILE;
+
+    let tmp = fresh_temp_dir("stage4a_cli_dense");
+    let store_dir = tmp.join("store");
+    let qvec_json_path = tmp.join("qvec.json");
+    let qvecs_bin_path = tmp.join("qvecs.f32");
+    let queries_path = tmp.join("queries.jsonl");
+    let out_path = tmp.join("out.json");
+
+    let traces = vec![
+        Trace {
+            id: "d0".into(),
+            repo: "r/a".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "alpha beta gamma telemetry logging dashboard".into(),
+            }],
+        },
+        Trace {
+            id: "d1".into(),
+            repo: "r/a".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "rotate ephemeral signing keys before lease expiration".into(),
+            }],
+        },
+        Trace {
+            id: "d2".into(),
+            repo: "r/b".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "delta epsilon zeta billing webhook retry queue".into(),
+            }],
+        },
+    ];
+    excellentdb::ingest(traces.into_iter(), &store_dir, &IngestOptions::default()).unwrap();
+
+    let dim = 64usize;
+    let mut uvecs = vec![0.0f32; 3 * dim];
+    uvecs[0] = 1.0; // d0
+    uvecs[dim + 1] = 1.0; // d1
+    uvecs[2 * dim + 2] = 1.0; // d2
+    let ivf_blob = build_dense_ivf_deduped(
+        dim,
+        &uvecs,
+        &[0, 1, 2],
+        &[0, 1, 2],
+        &DenseIvfBuildOptions {
+            num_clusters: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs::write(store_dir.join(DENSE_IVF_FILE), &ivf_blob).unwrap();
+
+    let mut qv = vec![0.0f32; dim];
+    qv[1] = 1.0; // points to d1
+    fs::write(&qvec_json_path, serde_json::to_string(&qv).unwrap()).unwrap();
+    let qv_bytes: Vec<u8> = qv.iter().flat_map(|f| f.to_le_bytes()).collect();
+    fs::write(&qvecs_bin_path, &qv_bytes).unwrap();
+    fs::write(
+        &queries_path,
+        r#"{"qid":0,"split":"tune","q":"certificate rollover","rewrites":["credential renewal","token refresh"]}"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_excellentdb");
+    let srch = Command::new(bin)
+        .args([
+            "search",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--q",
+            "certificate rollover",
+            "--multi-query",
+            "credential renewal",
+            "--dense-ivf",
+            "--dense-qvec",
+            qvec_json_path.to_str().unwrap(),
+            "--dense-fusion",
+            "margin-rrf",
+            "--dense-weight",
+            "0.75",
+            "--json",
+        ])
+        .output()
+        .expect("run tsp search");
+    assert!(
+        srch.status.success(),
+        "search stderr: {}",
+        String::from_utf8_lossy(&srch.stderr)
+    );
+    let sj: serde_json::Value = serde_json::from_slice(&srch.stdout).unwrap();
+    assert_eq!(sj["ids"][0], "d1");
+
+    let qry = Command::new(bin)
+        .args([
+            "query",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--queries",
+            queries_path.to_str().unwrap(),
+            "--split",
+            "tune",
+            "--mode",
+            "hybrid",
+            "--multi-query",
+            "--dense-ivf",
+            "--dense-qvecs",
+            qvecs_bin_path.to_str().unwrap(),
+            "--dense-fusion",
+            "calibrated",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run tsp query");
+    assert!(
+        qry.status.success(),
+        "query stderr: {}",
+        String::from_utf8_lossy(&qry.stderr)
+    );
+    let qj: serde_json::Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+    assert_eq!(qj["results"][0]["ids"][0], "d1");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn shard_tombstone_set_hides_docs_in_store_multistore_cold_and_compact() {
+    use excellentdb::{
+        add_tombstones, compact_store, compact_store_in_place, write_tombstones,
+        MultiQueryOptions, TombstoneSet, TOMBSTONES_FILE,
+    };
+    use std::process::Command;
+
+    fn scan_bytes(root: &std::path::Path, needle: &[u8]) -> Vec<String> {
+        fn walk(base: &std::path::Path, cur: &std::path::Path, needle: &[u8], hits: &mut Vec<String>) {
+            let Ok(rd) = fs::read_dir(cur) else { return };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(base, &p, needle, hits);
+                } else if let Ok(bytes) = fs::read(&p) {
+                    if bytes.windows(needle.len()).any(|w| w == needle) {
+                        hits.push(p.strip_prefix(base).unwrap_or(&p).display().to_string());
+                    }
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        walk(root, root, needle, &mut hits);
+        hits
+    }
+
+    // Build a corpus with shared words + distinct needles per trace so we verify both
+    // immediate hiding, k-filling, score preservation, and physical byte purge.
+    let traces = vec![
+        Trace {
+            id: "doc-0".into(),
+            repo: "acme/core".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "deployment pipeline canary_alpha_secret_9001 rollout checklist".into(),
+            }],
+        },
+        Trace {
+            id: "doc-1".into(),
+            repo: "acme/core".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "deployment pipeline canary_beta_keep_9002 rollout checklist".into(),
+            }],
+        },
+        Trace {
+            id: "doc-2".into(),
+            repo: "acme/core".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "deployment pipeline canary_gamma_secret_9003 rollout checklist".into(),
+            }],
+        },
+        Trace {
+            id: "doc-3".into(),
+            repo: "acme/core".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "deployment pipeline canary_delta_keep_9004 rollout checklist".into(),
+            }],
+        },
+        Trace {
+            id: "doc-4".into(),
+            repo: "acme/core".into(),
+            steps: vec![Step {
+                role: "user".into(),
+                text: "deployment pipeline canary_epsilon_keep_9005 rollout checklist".into(),
+            }],
+        },
+    ];
+
+    // 1. Single-segment Store: verify zero regression without tombstones, then tombstone by index + ID!
+    let single_dir = fresh_temp_dir("tomb-single");
+    excellentdb::ingest(traces.clone().into_iter(), &single_dir, &IngestOptions::default()).unwrap();
+
+    let store_base = Store::open(&single_dir).unwrap();
+    assert_eq!(store_base.tombstone_count().unwrap(), 0);
+    assert!(
+        !store_base
+            .stats()
+            .unwrap()
+            .files
+            .iter()
+            .any(|(n, _)| n == TOMBSTONES_FILE)
+    );
+    let base_kw = store_base
+        .search(&Query::new("canary_beta_keep_9002 deployment", Mode::Keyword, 3))
+        .unwrap();
+    assert_eq!(base_kw[0].id, "doc-1");
+
+    // Write tombstones.bin hiding doc index 0 (doc-0) and string ID "doc-2".
+    let ts = TombstoneSet::from_parts(vec![0], vec!["doc-2".into()]);
+    write_tombstones(&single_dir, &ts).unwrap();
+
+    // Live reload on existing open handle works immediately!
+    assert_eq!(store_base.reload_tombstones().unwrap(), 2);
+    assert!(store_base.get("doc-0").unwrap().is_none());
+    assert!(store_base.get("doc-2").unwrap().is_none());
+    assert!(store_base.get_steps("doc-0").unwrap().is_none());
+    assert!(store_base.get("doc-1").unwrap().is_some());
+
+    // Fresh open honors tombstones across Keyword, Vector, Hybrid, MultiQuery, Cold search, and get_doc!
+    let store = Store::open(&single_dir).unwrap();
+    for mode in [Mode::Keyword, Mode::Vector, Mode::Hybrid] {
+        assert!(
+            store
+                .search(&Query::new("canary_alpha_secret_9001", mode, 5))
+                .unwrap()
+                .iter()
+                .all(|h| h.id != "doc-0"),
+            "doc-0 leaked in {mode:?}"
+        );
+        let hits = store
+            .search(&Query::new("deployment pipeline rollout checklist", mode, 3))
+            .unwrap();
+        assert_eq!(hits.len(), 3, "should still fill k=3 live hits in {mode:?}");
+        assert!(hits.iter().all(|h| h.id != "doc-0" && h.id != "doc-2"));
+    }
+    // Live doc scoring stays identical!
+    let live_kw = store
+        .search(&Query::new("canary_beta_keep_9002 deployment", Mode::Keyword, 3))
+        .unwrap();
+    assert_eq!(live_kw[0].id, "doc-1");
+    assert_eq!(live_kw[0].score.to_bits(), base_kw[0].score.to_bits());
+
+    let mq_hits = store
+        .search_multi_query(
+            &["deployment pipeline", "rollout checklist"],
+            &MultiQueryOptions::new(Mode::Hybrid, 3),
+        )
+        .unwrap();
+    assert_eq!(mq_hits.len(), 3);
+    assert!(mq_hits.iter().all(|h| h.id != "doc-0" && h.id != "doc-2"));
+
+    let (cold_hits, _) = cold_search(
+        &LocalBlob::open(&single_dir),
+        &Query::new("deployment pipeline rollout", Mode::Keyword, 3),
+    )
+    .unwrap();
+    assert_eq!(cold_hits.len(), 3);
+    assert!(cold_hits.iter().all(|h| h.id != "doc-0" && h.id != "doc-2"));
+    assert!(get_doc(&LocalBlob::open(&single_dir), "doc-0").unwrap().is_none());
+    assert!(get_doc(&LocalBlob::open(&single_dir), "doc-2").unwrap().is_none());
+    assert!(get_doc(&LocalBlob::open(&single_dir), "doc-1").unwrap().is_some());
+
+    // Compact in place physically purges tombstoned docs from disk!
+    let cs = compact_store_in_place(&single_dir).unwrap();
+    assert_eq!((cs.docs_before, cs.docs_after, cs.docs_dropped), (5, 3, 2));
+    assert!(!single_dir.join(TOMBSTONES_FILE).exists());
+    assert_eq!(scan_bytes(&single_dir, b"canary_alpha_secret_9001"), Vec::<String>::new());
+    assert_eq!(scan_bytes(&single_dir, b"canary_gamma_secret_9003"), Vec::<String>::new());
+    let after_store = Store::open(&single_dir).unwrap();
+    assert_eq!(after_store.stats().unwrap().docs, 3);
+    assert!(after_store.get("doc-1").unwrap().unwrap().contains("canary_beta_keep_9002"));
+
+    // 2. Sharded MultiStore: test BOTH per-shard tombstones.bin (by u32 index) AND root tombstones.bin (by ID)!
+    let sharded_dir = fresh_temp_dir("tomb-sharded");
+    let shard_opts = ShardOptions {
+        shard_bytes: 120,
+        ..ShardOptions::default()
+    };
+    let sstats = ingest_sharded(traces.into_iter(), &sharded_dir, &shard_opts).unwrap();
+    assert!(sstats.shards >= 2, "need >=2 shards for sharded tombstone test");
+
+    // Put a per-shard tombstone (local doc_idx 0 in shard-0000 => "doc-0") AND root tombstone ("doc-2")!
+    let shard0_name = MultiStore::open(&sharded_dir)
+        .unwrap()
+        .manifest()
+        .unwrap()
+        .shards[0]
+        .name
+        .clone();
+    write_tombstones(sharded_dir.join(&shard0_name), &TombstoneSet::from_indices(vec![0])).unwrap();
+    add_tombstones(&sharded_dir, &[], &["doc-2".into()]).unwrap();
+
+    let ms = MultiStore::open(&sharded_dir).unwrap();
+    assert_eq!(ms.tombstone_count().unwrap(), 2);
+    assert!(ms.get("doc-0").unwrap().is_none());
+    assert!(ms.get("doc-2").unwrap().is_none());
+    assert!(ms.get("doc-1").unwrap().is_some());
+
+    for mode in [Mode::Keyword, Mode::Vector, Mode::Hybrid] {
+        let hits = ms
+            .search(&Query::new("deployment pipeline rollout checklist", mode, 3))
+            .unwrap();
+        assert_eq!(hits.len(), 3, "sharded {mode:?} must fill k=3 live hits");
+        assert!(hits.iter().all(|h| h.id != "doc-0" && h.id != "doc-2"));
+    }
+    assert!(get_doc(&LocalBlob::open(&sharded_dir), "doc-0").unwrap().is_none());
+    assert!(get_doc(&LocalBlob::open(&sharded_dir), "doc-2").unwrap().is_none());
+
+    // Compact sharded store into a fresh dir + test CLI `forget` & `compact` on archive!
+    let compact_dst = fresh_temp_dir("tomb-sharded-out");
+    let st = compact_store(&sharded_dir, &compact_dst).unwrap();
+    assert_eq!((st.docs_before, st.docs_after, st.docs_dropped), (5, 3, 2));
+    assert_eq!(scan_bytes(&compact_dst, b"canary_alpha_secret_9001"), Vec::<String>::new());
+    assert_eq!(scan_bytes(&compact_dst, b"canary_gamma_secret_9003"), Vec::<String>::new());
+
+    let bin = env!("CARGO_BIN_EXE_excellentdb");
+    let fgt_out = Command::new(bin)
+        .args(["forget", "--store", compact_dst.to_str().unwrap(), "--id", "doc-4"])
+        .output()
+        .unwrap();
+    assert!(fgt_out.status.success(), "{}", String::from_utf8_lossy(&fgt_out.stderr));
+    let fgt_json: serde_json::Value = serde_json::from_slice(&fgt_out.stdout).unwrap();
+    assert_eq!(fgt_json["affected_docs"], 1);
+    assert!(MultiStore::open(&compact_dst).unwrap().get("doc-4").unwrap().is_none());
+
+    let cmp_out = Command::new(bin)
+        .args(["compact", "--store", compact_dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cmp_out.status.success(), "{}", String::from_utf8_lossy(&cmp_out.stderr));
+    let cmp_json: serde_json::Value = serde_json::from_slice(&cmp_out.stdout).unwrap();
+    assert_eq!(cmp_json["docs_dropped"], 1);
+    assert_eq!(cmp_json["docs_after"], 2);
+    assert_eq!(scan_bytes(&compact_dst, b"canary_epsilon_keep_9005"), Vec::<String>::new());
+
+    let _ = fs::remove_dir_all(&single_dir);
+    let _ = fs::remove_dir_all(&sharded_dir);
+    let _ = fs::remove_dir_all(&compact_dst);
+}
+
+#[test]
+fn archive_repo_filter_explain_stats_health_and_export() {
+    use excellentdb::{
+        add_tombstones, compact_store, ingest, ingest_sharded, IngestOptions, Mode, MultiStore,
+        Query, ShardOptions, Step, Store, Trace, META_FILE, REPOS_FILE,
+    };
+    use std::process::Command;
+
+    let make_trace = |id: &str, repo: &str, text: &str| Trace {
+        id: id.into(),
+        repo: repo.into(),
+        steps: vec![Step {
+            role: "user".into(),
+            text: text.into(),
+        }],
+    };
+    let traces = vec![
+        make_trace("t1", "acme/api", "kubernetes ingress tls certificate renewal issue"),
+        make_trace("t2", "acme/web", "kubernetes ingress tls certificate renewal frontend"),
+        make_trace("t3", "beta/cli", "kubernetes ingress tls certificate renewal cli tool"),
+        make_trace("t4", "acme/api", "kubernetes ingress tls certificate tombstoned secret"),
+    ];
+
+    // 1. Single-segment archive store with repos.bin
+    let single_dir = fresh_temp_dir("repo-ux-single");
+    ingest(traces.clone().into_iter(), &single_dir, &IngestOptions::default()).unwrap();
+    assert!(single_dir.join(REPOS_FILE).exists());
+    add_tombstones(&single_dir, &[], &["t4".into()]).unwrap();
+
+    let st = Store::open(&single_dir).unwrap();
+    for mode in [Mode::Keyword, Mode::Vector, Mode::Hybrid] {
+        let exact = st
+            .search_with_repo(&Query::new("kubernetes ingress tls", mode, 10), "acme/api")
+            .unwrap();
+        assert_eq!(exact.len(), 1, "single {mode:?} exact repo + tombstone");
+        assert_eq!(exact[0].id, "t1");
+
+        let pfx = st
+            .search_with_repo(&Query::new("kubernetes ingress tls", mode, 10), "acme/")
+            .unwrap();
+        assert_eq!(pfx.len(), 2, "single {mode:?} prefix repo");
+        assert!(pfx.iter().all(|h| h.id == "t1" || h.id == "t2"));
+
+        let none = st
+            .search_with_repo(&Query::new("kubernetes ingress tls", mode, 10), "gamma/")
+            .unwrap();
+        assert!(none.is_empty());
+    }
+
+    // 2. Sharded archive store + CLI search/query/explain/stats/health/export + compact preserves repo!
+    let sharded_dir = fresh_temp_dir("repo-ux-sharded");
+    let shard_opts = ShardOptions {
+        shard_bytes: 120,
+        ..ShardOptions::default()
+    };
+    ingest_sharded(traces.into_iter(), &sharded_dir, &shard_opts).unwrap();
+    add_tombstones(&sharded_dir, &[], &["t4".into()]).unwrap();
+
+    let ms = MultiStore::open(&sharded_dir).unwrap();
+    assert!(ms.num_shards() >= 2);
+    let acme_hits = ms
+        .search_with_repo(&Query::new("kubernetes ingress tls", Mode::Hybrid, 10), "acme")
+        .unwrap();
+    assert_eq!(acme_hits.len(), 2);
+    assert!(acme_hits.iter().all(|h| h.id == "t1" || h.id == "t2"));
+
+    // Compaction preserves repos.bin metadata!
+    let compacted = fresh_temp_dir("repo-ux-compacted");
+    compact_store(&sharded_dir, &compacted).unwrap();
+    let ms_comp = MultiStore::open(&compacted).unwrap();
+    assert_eq!(ms_comp.doc_repo("t3").unwrap().as_deref(), Some("beta/cli"));
+    let beta_hits = ms_comp
+        .search_with_repo(&Query::new("kubernetes ingress tls", Mode::Keyword, 5), "beta*")
+        .unwrap();
+    assert_eq!(beta_hits.len(), 1);
+    assert_eq!(beta_hits[0].id, "t3");
+
+    let bin = env!("CARGO_BIN_EXE_excellentdb");
+
+    // CLI search --repo & explain --repo on archive
+    let srch = Command::new(bin)
+        .args([
+            "search",
+            "--store",
+            sharded_dir.to_str().unwrap(),
+            "--q",
+            "kubernetes ingress tls",
+            "--mode",
+            "kw",
+            "--repo",
+            "beta/cli",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(srch.status.success(), "{}", String::from_utf8_lossy(&srch.stderr));
+    let srch_v: serde_json::Value = serde_json::from_slice(&srch.stdout).unwrap();
+    assert_eq!(srch_v["ids"], serde_json::json!(["t3"]));
+
+    let exp = Command::new(bin)
+        .args([
+            "explain",
+            "kubernetes ingress tls",
+            "--store",
+            sharded_dir.to_str().unwrap(),
+            "--repo",
+            "acme/web",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp.status.success(), "{}", String::from_utf8_lossy(&exp.stderr));
+    let exp_v: serde_json::Value = serde_json::from_slice(&exp.stdout).unwrap();
+    assert_eq!(exp_v["store_type"], "archive");
+    assert_eq!(exp_v["ids"], serde_json::json!(["t2"]));
+    assert_eq!(exp_v["hits"][0]["repo"], "acme/web");
+
+    // CLI query --repo on archive
+    let q_file = sharded_dir.join("q.jsonl");
+    let q_out = sharded_dir.join("q_out.json");
+    fs::write(
+        &q_file,
+        format!(
+            "{}\n",
+            serde_json::json!({"qid": 7, "split": "dev", "q": "kubernetes ingress tls"})
+        ),
+    )
+    .unwrap();
+    let q_res = Command::new(bin)
+        .args([
+            "query",
+            "--store",
+            sharded_dir.to_str().unwrap(),
+            "--queries",
+            q_file.to_str().unwrap(),
+            "--split",
+            "dev",
+            "--mode",
+            "kw",
+            "--repo",
+            "acme/api",
+            "--out",
+            q_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(q_res.status.success(), "{}", String::from_utf8_lossy(&q_res.stderr));
+    let qv: serde_json::Value = serde_json::from_slice(&fs::read(&q_out).unwrap()).unwrap();
+    assert_eq!(qv["results"][0]["ids"], serde_json::json!(["t1"]));
+
+    // CLI stats & export on archive (export must honor tombstones + --repo!)
+    let st_out = Command::new(bin)
+        .args(["stats", "--store", sharded_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let st_v: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_v["store_type"], "archive");
+    assert_eq!(st_v["tombstones"], 1);
+    assert!(st_v["compression_ratio"].as_f64().unwrap() > 0.0);
+
+    let exp_file = sharded_dir.join("archive_export.jsonl");
+    let ex_out = Command::new(bin)
+        .args([
+            "export",
+            "--store",
+            sharded_dir.to_str().unwrap(),
+            "--repo",
+            "acme",
+            "--out",
+            exp_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ex_out.status.success(), "{}", String::from_utf8_lossy(&ex_out.stderr));
+    let exported = fs::read_to_string(&exp_file).unwrap();
+    assert!(exported.contains("\"t1\"") && exported.contains("\"t2\""));
+    assert!(!exported.contains("\"t3\"") && !exported.contains("\"t4\""));
+
+    // CLI health on healthy archive -> exit 0, then corrupt meta.bin -> exit non-zero!
+    let h_ok = Command::new(bin)
+        .args(["health", "--store", single_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(h_ok.status.success());
+    let h_ok_v: serde_json::Value = serde_json::from_slice(&h_ok.stdout).unwrap();
+    assert_eq!(h_ok_v["ok"], true);
+
+    fs::write(single_dir.join(META_FILE), b"corrupt-meta-bytes").unwrap();
+    let h_bad = Command::new(bin)
+        .args(["health", "--store", single_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!h_bad.status.success());
+    let h_bad_v: serde_json::Value = serde_json::from_slice(&h_bad.stdout).unwrap();
+    assert_eq!(h_bad_v["ok"], false);
+
+    let _ = fs::remove_dir_all(&single_dir);
+    let _ = fs::remove_dir_all(&sharded_dir);
+    let _ = fs::remove_dir_all(&compacted);
 }

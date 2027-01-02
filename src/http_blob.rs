@@ -203,7 +203,7 @@ fn validate_object_name(name: &str) -> Result<()> {
         || name.contains("..")
         || name
             .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'?' || b == b'#')
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'?' || b == b'#' || b == b'"' || b == b'\\')
     {
         return Err(Error::InvalidInput(format!(
             "invalid remote object name: `{name}`"
@@ -263,10 +263,12 @@ pub struct HttpBlob {
     token: Arc<String>,
     part_size: AtomicU64,
     max_concurrency: AtomicUsize,
+    coalesce_gap: AtomicUsize,
     object_sizes: Arc<RwLock<HashMap<String, u64>>>,
     gets: AtomicU64,
     rounds: AtomicU64,
     bytes: AtomicU64,
+    r2_subrequests: AtomicU64,
 }
 
 impl fmt::Debug for HttpBlob {
@@ -341,10 +343,12 @@ impl HttpBlob {
             token: Arc::new(token),
             part_size: AtomicU64::new(DEFAULT_PART_SIZE),
             max_concurrency: AtomicUsize::new(MAX_BATCH_CONCURRENCY),
+            coalesce_gap: AtomicUsize::new(usize::MAX),
             object_sizes: Arc::new(RwLock::new(HashMap::new())),
             gets: AtomicU64::new(0),
             rounds: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            r2_subrequests: AtomicU64::new(0),
         })
     }
 
@@ -352,6 +356,25 @@ impl HttpBlob {
     pub fn with_part_size(self, part_size: u64) -> Self {
         self.part_size.store(part_size, Ordering::Relaxed);
         self
+    }
+
+    /// Enable intra-batch range coalescing/deduplication on the same physical object for
+    /// `Slice` ranges separated by at most `gap_bytes` (default: disabled / `usize::MAX`).
+    /// Overlapping and adjacent ranges merge at `gap_bytes = 0`.
+    pub fn with_coalesce_gap(self, gap_bytes: usize) -> Self {
+        self.coalesce_gap.store(gap_bytes, Ordering::Relaxed);
+        self
+    }
+
+    /// Current configured intra-batch range coalescing gap (`None` when disabled).
+    pub fn coalesce_gap(&self) -> Option<usize> {
+        let g = self.coalesce_gap.load(Ordering::Relaxed);
+        if g == usize::MAX { None } else { Some(g) }
+    }
+
+    /// Total physical R2 subrequests issued across `POST /batch` items and fallback GETs.
+    pub fn r2_subrequests(&self) -> u64 {
+        self.r2_subrequests.load(Ordering::Relaxed)
     }
 
     /// Cap parallel HTTP connections used by this client (`1..=16`).
@@ -379,10 +402,12 @@ impl HttpBlob {
             token: Arc::clone(&self.token),
             part_size: AtomicU64::new(self.part_size.load(Ordering::Relaxed)),
             max_concurrency: AtomicUsize::new(self.max_concurrency.load(Ordering::Relaxed)),
+            coalesce_gap: AtomicUsize::new(self.coalesce_gap.load(Ordering::Relaxed)),
             object_sizes: Arc::new(RwLock::new(HashMap::new())),
             gets: AtomicU64::new(0),
             rounds: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
+            r2_subrequests: AtomicU64::new(0),
         }
     }
 
@@ -897,9 +922,18 @@ fn exchange_http(
     body: Option<&[u8]>,
     head_only: bool,
 ) -> Result<(HttpResponse, Option<TcpStream>)> {
-    stream.write_all(header_bytes)?;
     if let Some(b) = body {
-        stream.write_all(b)?;
+        if header_bytes.len().saturating_add(b.len()) <= 64 * 1024 {
+            let mut combined = Vec::with_capacity(header_bytes.len() + b.len());
+            combined.extend_from_slice(header_bytes);
+            combined.extend_from_slice(b);
+            stream.write_all(&combined)?;
+        } else {
+            stream.write_all(header_bytes)?;
+            stream.write_all(b)?;
+        }
+    } else {
+        stream.write_all(header_bytes)?;
     }
     stream.flush()?;
 
@@ -1047,6 +1081,211 @@ struct PhysTask {
     tail_probe: Option<(String, u64)>,
 }
 
+/// Mapping from one original `PhysTask` into a (possibly coalesced) effective task buffer.
+struct CoalescedMapping {
+    orig_task_idx: usize,
+    logical_idx: usize,
+    merged_idx: usize,
+    rel_offset: usize,
+    len: Option<usize>, // `None` means take full merged buffer (All/passthrough)
+    clamped: bool,      // If `true` with `Some(len)`, clamp slice end to fetched buffer length
+}
+
+/// Coalesce overlapping, adjacent, and `<= gap_bytes`-separated `Slice` / `Clamped` tasks and
+/// deduplicate `All` tasks on the same physical object (capped at [`MAX_BATCH_RESPONSE_BYTES`]).
+/// Preserves strict original task ordering across multi-part logical reads.
+fn coalesce_phys_tasks(tasks: Vec<PhysTask>, gap_bytes: usize) -> (Vec<PhysTask>, Vec<CoalescedMapping>) {
+    let n = tasks.len();
+    if n <= 1 {
+        let mappings = tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| CoalescedMapping {
+                orig_task_idx: i,
+                logical_idx: t.logical_idx,
+                merged_idx: i,
+                rel_offset: 0,
+                len: None,
+                clamped: false,
+            })
+            .collect();
+        return (tasks, mappings);
+    }
+
+    let mut range_groups: BTreeMap<String, Vec<(u64, u64, usize, usize, bool)>> = BTreeMap::new();
+    let mut all_seen: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<PhysTask> = Vec::with_capacity(n);
+    let mut passthrough: Vec<(usize, PhysTask)> = Vec::new();
+    let mut mappings: Vec<CoalescedMapping> = Vec::with_capacity(n);
+
+    for (orig_idx, task) in tasks.into_iter().enumerate() {
+        let eligible = !task.allow_404_eof
+            && task.fallback_unparted_name.is_none()
+            && task.tail_probe.is_none();
+        if eligible {
+            match task.range {
+                ReadRange::Slice { offset, len } => {
+                    let end = offset.saturating_add(len as u64);
+                    range_groups
+                        .entry(task.raw_name)
+                        .or_default()
+                        .push((offset, end, task.logical_idx, orig_idx, false));
+                    continue;
+                }
+                ReadRange::Clamped { offset, max_len } => {
+                    let end = offset.saturating_add(max_len as u64);
+                    range_groups
+                        .entry(task.raw_name)
+                        .or_default()
+                        .push((offset, end, task.logical_idx, orig_idx, true));
+                    continue;
+                }
+                ReadRange::All => {
+                    if let Some(&mi) = all_seen.get(&task.raw_name) {
+                        mappings.push(CoalescedMapping {
+                            orig_task_idx: orig_idx,
+                            logical_idx: task.logical_idx,
+                            merged_idx: mi,
+                            rel_offset: 0,
+                            len: None,
+                            clamped: false,
+                        });
+                    } else {
+                        let mi = merged.len();
+                        let li = task.logical_idx;
+                        all_seen.insert(task.raw_name.clone(), mi);
+                        merged.push(task);
+                        mappings.push(CoalescedMapping {
+                            orig_task_idx: orig_idx,
+                            logical_idx: li,
+                            merged_idx: mi,
+                            rel_offset: 0,
+                            len: None,
+                            clamped: false,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        passthrough.push((orig_idx, task));
+    }
+
+    for (raw_name, mut spans) in range_groups {
+        spans.sort_unstable_by_key(|&(s, e, _, _, _)| (s, e));
+        let mut i = 0usize;
+        while i < spans.len() {
+            let cur_start = spans[i].0;
+            let mut cur_end = spans[i].1;
+            let mut group_clamped = spans[i].4;
+            let group_begin = i;
+            i += 1;
+            while i < spans.len() {
+                let (ns, ne, _, _, is_clamped) = spans[i];
+                let new_end = cur_end.max(ne);
+                if ns <= cur_end.saturating_add(gap_bytes as u64)
+                    && new_end.saturating_sub(cur_start) <= MAX_BATCH_RESPONSE_BYTES
+                {
+                    cur_end = new_end;
+                    group_clamped |= is_clamped;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let merged_idx = merged.len();
+            let span_len = (cur_end - cur_start) as usize;
+            let range = if group_clamped {
+                ReadRange::Clamped {
+                    offset: cur_start,
+                    max_len: span_len,
+                }
+            } else {
+                ReadRange::Slice {
+                    offset: cur_start,
+                    len: span_len,
+                }
+            };
+            merged.push(PhysTask {
+                logical_idx: 0,
+                raw_name: raw_name.clone(),
+                range,
+                allow_404_eof: false,
+                fallback_unparted_name: None,
+                tail_probe: None,
+            });
+            for &(s, e, li, orig_idx, is_clamped) in &spans[group_begin..i] {
+                mappings.push(CoalescedMapping {
+                    orig_task_idx: orig_idx,
+                    logical_idx: li,
+                    merged_idx,
+                    rel_offset: (s - cur_start) as usize,
+                    len: Some((e - s) as usize),
+                    clamped: is_clamped,
+                });
+            }
+        }
+    }
+
+    for (orig_idx, task) in passthrough {
+        let merged_idx = merged.len();
+        let li = task.logical_idx;
+        merged.push(task);
+        mappings.push(CoalescedMapping {
+            orig_task_idx: orig_idx,
+            logical_idx: li,
+            merged_idx,
+            rel_offset: 0,
+            len: None,
+            clamped: false,
+        });
+    }
+
+    mappings.sort_unstable_by_key(|m| m.orig_task_idx);
+    (merged, mappings)
+}
+
+/// Zero-overhead JSON serialization for `POST /batch` without per-item `serde_json::Value` allocs.
+fn encode_batch_json(chunk: &[PhysTask], pre: &str) -> Result<Vec<u8>> {
+    let mut payload = Vec::with_capacity(chunk.len() * 64 + 2);
+    payload.push(b'[');
+    for (i, task) in chunk.iter().enumerate() {
+        validate_object_name(&task.raw_name)?;
+        if i > 0 {
+            payload.push(b',');
+        }
+        match task.range {
+            ReadRange::Slice { offset, len } => {
+                let _ = write!(
+                    &mut payload,
+                    "{{\"name\":\"{pre}{}\",\"offset\":{offset},\"length\":{}}}",
+                    task.raw_name,
+                    len as u64
+                );
+            }
+            ReadRange::Clamped { offset, max_len } => {
+                let _ = write!(
+                    &mut payload,
+                    "{{\"name\":\"{pre}{}\",\"offset\":{offset},\"length\":{}}}",
+                    task.raw_name,
+                    max_len as u64
+                );
+            }
+            ReadRange::All => {
+                // Omit `length` so the Worker reads the full object or replies 413 if
+                // it exceeds MAX_BATCH_BYTES (preventing silent truncation at 8 MiB).
+                let _ = write!(
+                    &mut payload,
+                    "{{\"name\":\"{pre}{}\",\"offset\":0}}",
+                    task.raw_name
+                );
+            }
+        }
+    }
+    payload.push(b']');
+    Ok(payload)
+}
+
 impl HttpBlob {
     fn exec_single_task(&self, task: &PhysTask) -> Result<(Vec<u8>, u64, u64)> {
         match self.fetch_physical(&task.raw_name, task.range) {
@@ -1136,6 +1375,7 @@ impl HttpBlob {
         }
         if batch_gets > 0 {
             self.gets.fetch_add(batch_gets, Ordering::Relaxed);
+            self.r2_subrequests.fetch_add(batch_gets, Ordering::Relaxed);
             self.bytes.fetch_add(batch_bytes, Ordering::Relaxed);
         }
         Ok(bufs)
@@ -1144,7 +1384,7 @@ impl HttpBlob {
     fn parse_and_validate_batch_200(
         &self,
         chunk: &[PhysTask],
-        resp: &HttpResponse,
+        resp: HttpResponse,
     ) -> Result<Vec<Vec<u8>>> {
         if let Some(cl) = resp.content_length {
             if resp.body.len() as u64 != cl {
@@ -1185,9 +1425,15 @@ impl HttpBlob {
 
         let mut out = Vec::with_capacity(chunk.len());
         let mut pos = 0usize;
+        let mut body_opt = Some(resp.body);
         for (task, len) in chunk.iter().zip(lengths.into_iter()) {
-            let slice = resp.body[pos..pos + len].to_vec();
-            pos += len;
+            let slice = if chunk.len() == 1 {
+                body_opt.take().unwrap()
+            } else {
+                let s = body_opt.as_ref().unwrap()[pos..pos + len].to_vec();
+                pos += len;
+                s
+            };
             match task.range {
                 ReadRange::Slice { len: want, .. } => {
                     if slice.len() != want {
@@ -1223,6 +1469,7 @@ impl HttpBlob {
                             match self.fetch_physical(&pname, ReadRange::All) {
                                 Ok((part_buf, w, g)) => {
                                     self.gets.fetch_add(g, Ordering::Relaxed);
+                                    self.r2_subrequests.fetch_add(g, Ordering::Relaxed);
                                     self.rounds.fetch_add(1, Ordering::Relaxed);
                                     self.bytes.fetch_add(w, Ordering::Relaxed);
                                     let clen = part_buf.len() as u64;
@@ -1234,6 +1481,7 @@ impl HttpBlob {
                                 }
                                 Err(Error::NotFound(_)) => {
                                     self.gets.fetch_add(1, Ordering::Relaxed);
+                                    self.r2_subrequests.fetch_add(1, Ordering::Relaxed);
                                     self.rounds.fetch_add(1, Ordering::Relaxed);
                                     break;
                                 }
@@ -1261,6 +1509,7 @@ impl HttpBlob {
                 let (buf, wire, gets) = self.exec_single_task(&chunk[0])?;
                 if gets > 0 {
                     self.gets.fetch_add(gets, Ordering::Relaxed);
+                    self.r2_subrequests.fetch_add(gets, Ordering::Relaxed);
                     self.bytes.fetch_add(wire, Ordering::Relaxed);
                 }
                 return Ok(vec![buf]);
@@ -1268,40 +1517,7 @@ impl HttpBlob {
         }
 
         let pre = Self::read_prefix();
-        let mut items = Vec::with_capacity(chunk.len());
-        for task in chunk {
-            validate_object_name(&task.raw_name)?;
-            let full_name = if pre.is_empty() {
-                task.raw_name.clone()
-            } else {
-                format!("{pre}{}", task.raw_name)
-            };
-            match task.range {
-                ReadRange::Slice { offset, len } => {
-                    items.push(serde_json::json!({
-                        "name": full_name,
-                        "offset": offset,
-                        "length": len as u64,
-                    }));
-                }
-                ReadRange::Clamped { offset, max_len } => {
-                    items.push(serde_json::json!({
-                        "name": full_name,
-                        "offset": offset,
-                        "length": max_len as u64,
-                    }));
-                }
-                ReadRange::All => {
-                    // Omit `length` so the Worker reads the full object or replies 413 if
-                    // it exceeds MAX_BATCH_BYTES (preventing silent truncation at 8 MiB).
-                    items.push(serde_json::json!({
-                        "name": full_name,
-                        "offset": 0u64,
-                    }));
-                }
-            }
-        }
-        let payload = serde_json::to_vec(&items)?;
+        let payload = encode_batch_json(chunk, &pre)?;
 
         let mut last_err: Option<Error> = None;
         for attempt in 0..=MAX_BATCH_RETRIES {
@@ -1310,8 +1526,10 @@ impl HttpBlob {
                     200 => {
                         let wire_bytes = resp.body.len() as u64;
                         self.gets.fetch_add(1, Ordering::Relaxed);
+                        self.r2_subrequests
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                         self.bytes.fetch_add(wire_bytes, Ordering::Relaxed);
-                        match self.parse_and_validate_batch_200(chunk, &resp) {
+                        match self.parse_and_validate_batch_200(chunk, resp) {
                             Ok(out) => return Ok(out),
                             Err(e) => {
                                 last_err = Some(e);
@@ -1321,14 +1539,24 @@ impl HttpBlob {
                     413 => {
                         if chunk.len() > 1 {
                             let mid = chunk.len() / 2;
-                            let mut left = self.exec_batch_chunk_inner(&chunk[..mid])?;
-                            let right = self.exec_batch_chunk_inner(&chunk[mid..])?;
+                            let (lres, rres) = std::thread::scope(|scope| {
+                                let rhandle =
+                                    scope.spawn(|| self.exec_batch_chunk_inner(&chunk[mid..]));
+                                let lres = self.exec_batch_chunk_inner(&chunk[..mid]);
+                                let rres = rhandle.join().unwrap_or_else(|_| {
+                                    Err(Error::Io(io::Error::other("413 split worker panicked")))
+                                });
+                                (lres, rres)
+                            });
+                            let mut left = lres?;
+                            let right = rres?;
                             left.extend(right);
                             return Ok(left);
                         } else {
                             let (buf, wire, gets) = self.exec_single_task(&chunk[0])?;
                             if gets > 0 {
                                 self.gets.fetch_add(gets, Ordering::Relaxed);
+                                self.r2_subrequests.fetch_add(gets, Ordering::Relaxed);
                                 self.bytes.fetch_add(wire, Ordering::Relaxed);
                             }
                             return Ok(vec![buf]);
@@ -1410,19 +1638,42 @@ impl Blob for HttpBlob {
         for (li, req) in reqs.iter().enumerate() {
             let parted = psize > 0 && req.name != "seal.json" && !is_part_filename(req.name);
             if !parted {
-                if !matches!(
-                    req.range,
-                    ReadRange::Slice { len: 0, .. } | ReadRange::Clamped { max_len: 0, .. }
-                ) {
-                    tasks.push(PhysTask {
-                        logical_idx: li,
-                        raw_name: req.name.to_owned(),
-                        range: req.range,
-                        allow_404_eof: false,
-                        fallback_unparted_name: None,
-                        tail_probe: None,
-                    });
-                }
+                let eff_range = match req.range {
+                    ReadRange::Slice { len: 0, .. } | ReadRange::Clamped { max_len: 0, .. } => {
+                        continue;
+                    }
+                    ReadRange::Clamped { offset, max_len } => {
+                        if let Some(sz) = self.known_size(req.name) {
+                            if offset == sz {
+                                continue;
+                            }
+                            if offset > sz {
+                                return Err(Error::Io(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "clamped range offset {offset} beyond EOF ({sz}) for {}",
+                                        req.name
+                                    ),
+                                )));
+                            }
+                            ReadRange::Slice {
+                                offset,
+                                len: (sz - offset).min(max_len as u64) as usize,
+                            }
+                        } else {
+                            req.range
+                        }
+                    }
+                    other => other,
+                };
+                tasks.push(PhysTask {
+                    logical_idx: li,
+                    raw_name: req.name.to_owned(),
+                    range: eff_range,
+                    allow_404_eof: false,
+                    fallback_unparted_name: None,
+                    tail_probe: None,
+                });
                 continue;
             }
 
@@ -1578,15 +1829,34 @@ impl Blob for HttpBlob {
             return Ok(vec![Vec::new(); reqs.len()]);
         }
 
+        let gap = self.coalesce_gap.load(Ordering::Relaxed);
+        let (eff_tasks, mappings) = if gap != usize::MAX {
+            coalesce_phys_tasks(tasks, gap)
+        } else {
+            let m = tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| CoalescedMapping {
+                    orig_task_idx: i,
+                    logical_idx: t.logical_idx,
+                    merged_idx: i,
+                    rel_offset: 0,
+                    len: None,
+                    clamped: false,
+                })
+                .collect();
+            (tasks, m)
+        };
+
         // Partition tasks into POST /batch calls capped at MAX_BATCH_RANGES (64) and
         // MAX_BATCH_RESPONSE_BYTES (8 MiB), issuing larger calls concurrently on up to 8 connections.
         let mut chunk_spans: Vec<(usize, usize)> = Vec::new();
         let mut idx = 0usize;
-        while idx < tasks.len() {
+        while idx < eff_tasks.len() {
             let start = idx;
             let mut est_bytes = 0u64;
-            while idx < tasks.len() && (idx - start) < MAX_BATCH_RANGES {
-                let task_est = match tasks[idx].range {
+            while idx < eff_tasks.len() && (idx - start) < MAX_BATCH_RANGES {
+                let task_est = match eff_tasks[idx].range {
                     ReadRange::Slice { len, .. } => len as u64,
                     ReadRange::Clamped { max_len, .. } => max_len as u64,
                     ReadRange::All => 0,
@@ -1606,16 +1876,12 @@ impl Blob for HttpBlob {
             chunk_spans.push((start, idx));
         }
 
-        let mut out: Vec<Vec<u8>> = vec![Vec::new(); reqs.len()];
         let n_chunks = chunk_spans.len();
-        if n_chunks == 1 {
+        let mut fetched_bufs: Vec<Vec<u8>> = if n_chunks == 1 {
             let (s, e) = chunk_spans[0];
-            let chunk = &tasks[s..e];
-            let chunk_bufs = self.exec_batch_chunk_inner(chunk)?;
+            let bufs = self.exec_batch_chunk_inner(&eff_tasks[s..e])?;
             self.rounds.fetch_add(1, Ordering::Relaxed);
-            for (task, buf) in chunk.iter().zip(chunk_bufs.into_iter()) {
-                out[task.logical_idx].extend_from_slice(&buf);
-            }
+            bufs
         } else {
             let max_c = self
                 .max_concurrency
@@ -1634,7 +1900,7 @@ impl Blob for HttpBlob {
                             break;
                         }
                         let (s, e) = chunk_spans[ci];
-                        let res = self.exec_batch_chunk_inner(&tasks[s..e]);
+                        let res = self.exec_batch_chunk_inner(&eff_tasks[s..e]);
                         if let Ok(mut guard) = results.lock() {
                             guard[ci] = Some(res);
                         }
@@ -1642,15 +1908,54 @@ impl Blob for HttpBlob {
                 }
             });
 
-            let chunk_results = results
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut combined = Vec::with_capacity(eff_tasks.len());
+            for slot in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                combined.extend(slot.expect("batch chunk worker result")?);
+            }
             self.rounds
                 .fetch_add(n_chunks.div_ceil(workers) as u64, Ordering::Relaxed);
-            for ((s, e), res_opt) in chunk_spans.into_iter().zip(chunk_results.into_iter()) {
-                let chunk_bufs = res_opt.expect("batch chunk worker result")?;
-                for (task, buf) in tasks[s..e].iter().zip(chunk_bufs.into_iter()) {
-                    out[task.logical_idx].extend_from_slice(&buf);
+            combined
+        };
+
+        let mut logical_counts = vec![0u32; reqs.len()];
+        let mut merged_use = vec![0u32; fetched_bufs.len()];
+        for map in &mappings {
+            logical_counts[map.logical_idx] = logical_counts[map.logical_idx].saturating_add(1);
+            merged_use[map.merged_idx] = merged_use[map.merged_idx].saturating_add(1);
+        }
+
+        let mut out: Vec<Vec<u8>> = vec![Vec::new(); reqs.len()];
+        for map in mappings {
+            let buf_len = fetched_bufs[map.merged_idx].len();
+            let can_move = logical_counts[map.logical_idx] == 1
+                && merged_use[map.merged_idx] == 1
+                && map.rel_offset == 0
+                && (map.len.is_none() || map.len == Some(buf_len));
+            if can_move {
+                out[map.logical_idx] = std::mem::take(&mut fetched_bufs[map.merged_idx]);
+                continue;
+            }
+            match map.len {
+                None => {
+                    out[map.logical_idx].extend_from_slice(&fetched_bufs[map.merged_idx]);
+                }
+                Some(len) => {
+                    if map.clamped {
+                        let s = map.rel_offset.min(buf_len);
+                        let e = s.saturating_add(len).min(buf_len);
+                        out[map.logical_idx].extend_from_slice(&fetched_bufs[map.merged_idx][s..e]);
+                    } else {
+                        let s = map.rel_offset;
+                        let e = s
+                            .checked_add(len)
+                            .ok_or_else(|| Error::Format("coalesced slice range overflow".into()))?;
+                        if e > buf_len {
+                            return Err(Error::Format(format!(
+                                "coalesced response shorter than requested slice [{s}..{e}) (got {buf_len} bytes)"
+                            )));
+                        }
+                        out[map.logical_idx].extend_from_slice(&fetched_bufs[map.merged_idx][s..e]);
+                    }
                 }
             }
         }
@@ -1669,6 +1974,7 @@ impl Blob for HttpBlob {
                 let pname = part_object_name(name, p);
                 let res = self.head_object_len(&pname)?;
                 self.gets.fetch_add(1, Ordering::Relaxed);
+                self.r2_subrequests.fetch_add(1, Ordering::Relaxed);
                 self.rounds.fetch_add(1, Ordering::Relaxed);
                 match res {
                     Some(l) => {
@@ -1682,6 +1988,7 @@ impl Blob for HttpBlob {
                         // Fallback check for unparted legacy object.
                         let unp = self.head_object_len(name)?;
                         self.gets.fetch_add(1, Ordering::Relaxed);
+                        self.r2_subrequests.fetch_add(1, Ordering::Relaxed);
                         self.rounds.fetch_add(1, Ordering::Relaxed);
                         return Ok(unp.unwrap_or(0));
                     }
@@ -1691,6 +1998,7 @@ impl Blob for HttpBlob {
         }
         let res = self.head_object_len(name)?;
         self.gets.fetch_add(1, Ordering::Relaxed);
+        self.r2_subrequests.fetch_add(1, Ordering::Relaxed);
         self.rounds.fetch_add(1, Ordering::Relaxed);
         Ok(res.unwrap_or(0))
     }
@@ -2867,5 +3175,108 @@ mod tests {
         assert_eq!(s1.rounds - s0.rounds, 1, "2 split batches run concurrently in 1 round");
         stop_big.store(true, Ordering::Relaxed);
         let _ = h_big.join();
+    }
+
+    #[test]
+    fn http_blob_coalesce_phys_tasks_and_batch_json_pure() {
+        let mk = |li: usize, name: &str, range: ReadRange| PhysTask {
+            logical_idx: li,
+            raw_name: name.to_owned(),
+            range,
+            allow_404_eof: false,
+            fallback_unparted_name: None,
+            tail_probe: None,
+        };
+        let tasks = vec![
+            mk(0, "g/post.bin.p00000", ReadRange::Slice { offset: 100, len: 50 }),
+            mk(1, "g/post.bin.p00000", ReadRange::Slice { offset: 120, len: 60 }), // overlaps
+            mk(2, "g/post.bin.p00000", ReadRange::Slice { offset: 180, len: 20 }), // adjacent
+            mk(3, "g/post.bin.p00000", ReadRange::Slice { offset: 600, len: 40 }), // gap=400
+            mk(4, "g/post.bin.p00000", ReadRange::Slice { offset: 5000, len: 30 }), // gap=4360 > 512
+            mk(5, "g/slots.bin.p00000", ReadRange::Slice { offset: 100, len: 10 }), // different object
+            mk(6, "seal.json", ReadRange::All),
+            mk(7, "seal.json", ReadRange::All), // duplicate All -> deduped
+            mk(8, "g/ids.bin.p00000", ReadRange::Clamped { offset: 0, max_len: 100 }),
+            mk(9, "g/ids.bin.p00000", ReadRange::Clamped { offset: 300, max_len: 200 }), // gap=200 <= 512, EOF at 420
+            mk(11, "g/ids.bin.p00000", ReadRange::Slice { offset: 150, len: 50 }), // mixed Slice inside Clamped gap!
+            // Multi-part logical_idx=10: part 0 (passthrough) then part 1 (coalesced slice)
+            PhysTask {
+                logical_idx: 10,
+                raw_name: "multi.bin.p00000".to_owned(),
+                range: ReadRange::Slice { offset: 0, len: 10 },
+                allow_404_eof: true, // forces passthrough
+                fallback_unparted_name: None,
+                tail_probe: None,
+            },
+            mk(10, "multi.bin.p00001", ReadRange::Slice { offset: 20, len: 10 }),
+        ];
+        let (merged, mappings) = coalesce_phys_tasks(tasks, 512);
+        // Expected merged: post[100..640], post[5000..5030], slots[100..110], seal.json(All),
+        //                  ids[0..500](Clamped covering Slice 150..200), multi.p00001[20..30], multi.p00000[0..10](passthrough)
+        assert_eq!(merged.len(), 7);
+        let fake: Vec<Vec<u8>> = merged
+            .iter()
+            .map(|t| match t.range {
+                ReadRange::Slice { offset, len } => {
+                    if t.raw_name == "multi.bin.p00000" {
+                        (0u8..10).collect()
+                    } else if t.raw_name == "multi.bin.p00001" {
+                        (10u8..20).collect()
+                    } else {
+                        (offset..offset + len as u64).map(|x| (x & 0xff) as u8).collect()
+                    }
+                }
+                ReadRange::Clamped { offset, max_len } => {
+                    // Simulate EOF at 420 for g/ids.bin.p00000
+                    let end = (offset + max_len as u64).min(420);
+                    (offset..end).map(|x| (x & 0xff) as u8).collect()
+                }
+                ReadRange::All => b"{\"v\":1}".to_vec(),
+            })
+            .collect();
+        let mut out: Vec<Vec<u8>> = vec![Vec::new(); 12];
+        for m in mappings {
+            let buf_len = fake[m.merged_idx].len();
+            match m.len {
+                None => out[m.logical_idx].extend_from_slice(&fake[m.merged_idx]),
+                Some(len) if m.clamped => {
+                    let s = m.rel_offset.min(buf_len);
+                    let e = s.saturating_add(len).min(buf_len);
+                    out[m.logical_idx].extend_from_slice(&fake[m.merged_idx][s..e]);
+                }
+                Some(len) => out[m.logical_idx]
+                    .extend_from_slice(&fake[m.merged_idx][m.rel_offset..m.rel_offset + len]),
+            }
+        }
+        assert_eq!(out[0], (100u64..150).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[1], (120u64..180).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[2], (180u64..200).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[3], (600u64..640).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[4], (5000u64..5030).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[5], (100u64..110).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[6], b"{\"v\":1}");
+        assert_eq!(out[7], b"{\"v\":1}");
+        assert_eq!(out[8], (0u64..100).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[9], (300u64..420).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        assert_eq!(out[11], (150u64..200).map(|x| (x & 0xff) as u8).collect::<Vec<_>>());
+        // Strict part ordering: part 0 (0..10) BEFORE part 1 (10..20)!
+        assert_eq!(out[10], (0u8..20).collect::<Vec<_>>());
+
+        // encode_batch_json matches serde_json structure identically.
+        let post_merged: Vec<PhysTask> = merged
+            .into_iter()
+            .filter(|t| t.raw_name == "g/post.bin.p00000")
+            .collect();
+        assert_eq!(post_merged.len(), 2);
+        let json_bytes = encode_batch_json(&post_merged, "pfx/").unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["name"], "pfx/g/post.bin.p00000");
+        assert_eq!(arr[0]["offset"], 100);
+        assert_eq!(arr[0]["length"], 540);
+        assert_eq!(arr[1]["name"], "pfx/g/post.bin.p00000");
+        assert_eq!(arr[1]["offset"], 5000);
+        assert_eq!(arr[1]["length"], 30);
     }
 }

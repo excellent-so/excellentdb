@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The commands people use every day: `mcp`, `import` and `setup`.
+//! The commands people use every day: `mcp`, `import`, `setup`, lifecycle tools (`forget`, `redact`, `supersede`, `compact`),
+//! and DB UX tools (`sessions`, `sql`, `explain`, `schema`, `health`, `export`).
 
 pub mod import;
+pub mod lifecycle;
 pub mod mcp;
 pub mod setup;
+pub mod ux;
 
 use std::env;
 use std::path::PathBuf;

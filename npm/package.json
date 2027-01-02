@@ -1,6 +1,6 @@
 {
   "name": "excellentdb",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "A small database for coding-agent logs. Your agents save to it and search it over MCP. It runs on your computer.",
   "mcpName": "so.excellent/excellentdb",
   "type": "module",
@@ -8,11 +8,11 @@
   "files": ["bin/", "LICENSE", "NOTICE", "README.md"],
   "engines": { "node": ">=18" },
   "optionalDependencies": {
-    "excellentdb-darwin-arm64": "0.1.1",
-    "excellentdb-darwin-x64": "0.1.1",
-    "excellentdb-linux-arm64": "0.1.1",
-    "excellentdb-linux-x64": "0.1.1",
-    "@excellent-so/excellentdb-win32-x64": "0.1.1"
+    "excellentdb-darwin-arm64": "0.2.0",
+    "excellentdb-darwin-x64": "0.2.0",
+    "excellentdb-linux-arm64": "0.2.0",
+    "excellentdb-linux-x64": "0.2.0",
+    "@excellent-so/excellentdb-win32-x64": "0.2.0"
   },
   "keywords": ["mcp", "logs", "agent-logs", "traces", "database", "search", "claude-code", "codex"],
   "homepage": "https://github.com/excellent-so/excellentdb",

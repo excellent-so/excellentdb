@@ -16,6 +16,10 @@ use crate::assoc::{
     AssocModel, SemVectorsData, ASSOC_FILE, SEM_VECS_FILE,
 };
 use crate::keyfield::KeyfieldCorpusStats;
+use crate::passage::{
+    encode_passage_index, extract_doc_passage_groups_with_card, DocPassageGroups,
+    PassageIndexBuilder, PASSAGES_FILE,
+};
 use crate::blob::LocalBlob;
 use crate::bloom::BloomFilter;
 use crate::codec;
@@ -23,12 +27,13 @@ use crate::error::{Error, Result};
 use crate::format::{
     chunk_ids_to_runs, compress_dict_block_with, decode_boilerplate, decode_shard_sidecar,
     encode_boilerplate, encode_chunk_block_with, encode_dict_block_raw, encode_docs_idx,
-    encode_meta, encode_postings, encode_routing, encode_shard_sidecar, encode_trigrams,
-    encode_vectors, BoilerplateData, ChunkBlockEntry, DictBlockMeta, DictBuildEntry, DocsIndex,
+    encode_meta, encode_postings_v12, encode_repos_indexed, encode_routing, encode_shard_sidecar,
+    encode_trigrams, encode_vectors_v11, write_vectors_blocked_streaming, default_vec_block_docs,
+    default_vectors_v12, BoilerplateData, ChunkBlockEntry, DictBlockMeta, DictBuildEntry, DocsIndex,
     RoutingData, ShardSidecar, StoreMeta, BLOOM_FILE, BOILERPLATE_FILE, DICT_BLOCK_SIZE,
     DICT_FILE, DOCS_FILE, DOCS_IDX_FILE, FORMAT_VERSION, INLINE_POSTING_MAX_DF, MAGIC_DICT,
-    MAGIC_POSTINGS, MANIFEST_FILE, META_FILE, POSTINGS_FILE, ROUTING_FILE, TRIGRAMS_FILE,
-    VECTORS_FILE,
+    MAGIC_POSTINGS, MANIFEST_FILE, META_FILE, POSTINGS_FILE, REPOS_FILE, ROUTING_FILE,
+    TRIGRAMS_FILE, VECTORS_FILE,
 };
 use crate::query::get_doc;
 use crate::shard::{Manifest, ShardEntry};
@@ -262,6 +267,11 @@ pub struct IngestOptions {
     /// Optional precomputed corpus-learned term association model (`assoc.bin`) for learned
     /// dense chunk vectors (`sem_vecs.bin`) and query-time term association expansion.
     pub assoc: Option<Arc<AssocModel>>,
+    /// Optional lossless sidecar session cards (`session_id -> summary text`) indexed into
+    /// `user_tf`/`total_tf`, `vectors.bin` slot 1, `passages.bin` (`GROUP_FLAG_CARD`), and one tail
+    /// `sem_vecs.bin` vector (leaving `key_tf` un-diluted). Never written to `docs.bin` or cited by
+    /// `resolve_passage_citation`.
+    pub session_cards: Option<Arc<HashMap<String, String>>>,
 }
 
 impl Default for IngestOptions {
@@ -273,8 +283,54 @@ impl Default for IngestOptions {
             verify_roundtrip: true,
             boilerplate: None,
             assoc: None,
+            session_cards: None,
         }
     }
+}
+
+/// Load sidecar session cards from a JSONL file.
+///
+/// Each non-empty line must be a JSON object containing `"id"` and a card text field (`"card"`,
+/// falling back to `"summary"` or `"text"`). Empty/whitespace cards are skipped.
+pub fn load_session_cards_jsonl(path: impl AsRef<Path>) -> Result<HashMap<String, String>> {
+    let f = File::open(path.as_ref())?;
+    let mut br = BufReader::with_capacity(1 << 20, f);
+    let mut line = String::new();
+    let mut cards = HashMap::new();
+    let mut line_no = 0usize;
+    loop {
+        line.clear();
+        if br.read_line(&mut line)? == 0 {
+            break;
+        }
+        line_no += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            Error::InvalidInput(format!("invalid session card JSON on line {line_no}: {e}"))
+        })?;
+        let Some(id) = v.get("id").and_then(|x| x.as_str()).map(str::trim) else {
+            return Err(Error::InvalidInput(format!(
+                "missing string 'id' in session card JSONL on line {line_no}"
+            )));
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let text = v
+            .get("card")
+            .or_else(|| v.get("summary"))
+            .or_else(|| v.get("text"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !text.is_empty() {
+            cards.insert(id.to_owned(), text.to_owned());
+        }
+    }
+    Ok(cards)
 }
 
 /// Summary metrics returned by [`ingest`] and [`ingest_jsonl`].
@@ -349,6 +405,9 @@ struct ProcessedDoc {
     doc_len: u32,
     user_doc_len: u32,
     key_doc_len: u32,
+    passage_groups: DocPassageGroups,
+    sem_scales: Vec<f32>,
+    sem_vecs_i8: Vec<i8>,
     term_shards: [Vec<(String, TermCounts)>; INV_SHARDS],
     tri_slots: Vec<u16>,
     sample_text: Option<String>,
@@ -930,7 +989,7 @@ fn parse_jsonl_trace(line: &str) -> Result<Trace> {
 
 /// Compute a compact token-level boilerplate mask (`true` = boilerplate) for one user turn
 /// against `bp` using only a single temporary `Vec<u64>` of token hashes (no token strings).
-fn user_step_boilerplate_mask(text: &str, bp: &BoilerplateTable) -> (Vec<bool>, usize) {
+pub(crate) fn user_step_boilerplate_mask(text: &str, bp: &BoilerplateTable) -> (Vec<bool>, usize) {
     let mut tok_hashes: Vec<u64> = Vec::new();
     tokenize_primary(text, |tok| {
         tok_hashes.push(fast_bytes_hash(tok.as_bytes()));
@@ -950,78 +1009,137 @@ fn user_step_boilerplate_mask(text: &str, bp: &BoilerplateTable) -> (Vec<bool>, 
     (is_tmpl, distinct_cnt)
 }
 
-/// Stream-index one document's user turns directly into `tf_map`, returning `(dl_add, udl_add)`.
-/// Uses zero persistent per-step token/shingle buffers.
-fn index_doc_user_texts(
-    user_texts: &[&str],
-    bp: &BoilerplateTable,
-    tf_map: &mut FxHashMap<String, TermCounts>,
-) -> (u32, u32) {
-    if user_texts.is_empty() {
-        return (0, 0);
+/// Returns true when a `role="system"` step is a subagent task-assignment prompt
+/// (`Message Type: NEW_TASK` / `Message Type: MESSAGE`).
+#[inline]
+pub fn is_operational_system_task_step(role: &str, text: &str) -> bool {
+    if role != "system" {
+        return false;
     }
-    const FIRST_DISTINCT_TOKEN_BUDGET: usize = 512;
-    let mut masks: Vec<Vec<bool>> = Vec::with_capacity(user_texts.len());
-    let mut first_distinct_turn: Option<usize> = None;
-    let mut fallback_turn: Option<usize> = None;
+    let trimmed = text.trim_start();
+    trimmed.starts_with("Message Type: NEW_TASK") || trimmed.starts_with("Message Type: MESSAGE")
+}
 
-    for (ti, &ut) in user_texts.iter().enumerate() {
-        let (mask, distinct_cnt) = user_step_boilerplate_mask(ut, bp);
-        if first_distinct_turn.is_none() && distinct_cnt >= 4 {
-            first_distinct_turn = Some(ti);
-        } else if fallback_turn.is_none() && distinct_cnt >= 1 {
-            fallback_turn = Some(ti);
-        }
-        masks.push(mask);
+/// Strip repetitive subagent message envelope labels (`Message Type: ...`, `Task name:`,
+/// `Sender:`, `Payload:`) while preserving task slugs and payload text.
+pub fn strip_system_message_labels(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("Message Type:") {
+        return text.to_owned();
     }
-    let lead_turn = first_distinct_turn.or(fallback_turn);
-
-    let mut dl_add: u32 = 0;
-    let mut udl_add: u32 = 0;
-    let mut add_tok = |tok: &str, is_tmpl: bool, is_lead: bool| {
-        let weight: u32 = 1;
-        dl_add += weight;
-        let entry = if let Some(e) = tf_map.get_mut(tok) {
-            e
-        } else {
-            tf_map.entry(tok.to_owned()).or_default()
-        };
-        entry.total_tf += weight;
-        if !is_tmpl {
-            let uw: u32 = if is_lead { 2 } else { 1 };
-            entry.user_tf += uw;
-            udl_add += uw;
-            if is_lead {
-                entry.chunk_tf[0] = entry.chunk_tf[0].saturating_add(1);
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_payload = false;
+    for line in trimmed.lines() {
+        if in_payload {
+            if !out.is_empty() {
+                out.push('\n');
             }
-            entry.chunk_tf[1] = entry.chunk_tf[1].saturating_add(3);
+            out.push_str(line);
+            continue;
         }
-    };
-
-    for (ti, (&ut, mask)) in user_texts.iter().zip(masks.iter()).enumerate() {
-        let is_lead_turn = lead_turn == Some(ti);
-        let mut lead_used: usize = 0;
-        let mut tok_idx: usize = 0;
-        tokenize_primary(ut, |tok| {
-            let is_tmpl = mask.get(tok_idx).copied().unwrap_or(false);
-            tok_idx += 1;
-            let is_lead = if is_lead_turn && !is_tmpl && lead_used < FIRST_DISTINCT_TOKEN_BUDGET {
-                lead_used += 1;
-                true
-            } else {
-                false
-            };
-            add_tok(tok, is_tmpl, is_lead);
-            if tok.contains('_') {
-                for part in tok.split('_') {
-                    if !part.is_empty() && part != tok {
-                        add_tok(part, is_tmpl, is_lead);
-                    }
+        let l = line.trim();
+        if l.starts_with("Message Type:") {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("Task name:").or_else(|| l.strip_prefix("Sender:")) {
+            let val = rest.trim().trim_start_matches("/root/").trim_start_matches("/root");
+            if !val.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
                 }
+                out.push_str(val);
             }
-        });
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("Payload:") {
+            in_payload = true;
+            let val = rest.trim();
+            if !val.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(val);
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
     }
-    (dl_add, udl_add)
+    out
+}
+
+/// Returns true when a `role="system"` step is clean operational prose (subagent task prompt,
+/// final answer, or assistant reply) — excluding system-prompt/harness envelopes AND excluding
+/// raw shell/JSON tool dumps (`Script completed`, `Wall time:`, `{`/`[`).
+#[inline]
+pub fn is_operational_system_prose_step(role: &str, text: &str) -> bool {
+    if role != "system" {
+        return false;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('<')
+        || trimmed.starts_with("You are ")
+        || trimmed.starts_with("# AGENTS.md")
+        || trimmed.starts_with("AGENTS.md")
+        || trimmed.starts_with("agents-md:")
+        || trimmed.starts_with("Fork started")
+        || trimmed.starts_with("Remote Control")
+        || trimmed.starts_with("Script completed")
+        || trimmed.starts_with("Script failed")
+        || trimmed.starts_with("Wall time:")
+        || trimmed.starts_with("Chunk ID:")
+        || trimmed.starts_with("Process exited")
+        || trimmed.starts_with("Exit code:")
+        || trimmed.starts_with("Command exited")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn is_tool_like_step(role: &str, text: &str) -> bool {
+    if role == "user" {
+        return false;
+    }
+    if matches!(role, "tool" | "tool_call" | "tool_result") {
+        return true;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Assistant reasoning blocks and JSON-wrapped final answers are prose, not tool dumps.
+    if trimmed.starts_with("[reasoning]") || trimmed.starts_with("{\"answer\"") {
+        return false;
+    }
+    // Shell-runner tool output envelopes (Codex exec/script outputs).
+    if trimmed.starts_with("Script completed")
+        || trimmed.starts_with("Script failed")
+        || trimmed.starts_with("Script running")
+        || trimmed.starts_with("Chunk ID:")
+        || trimmed.starts_with("Wall time:")
+        || trimmed.starts_with("Process exited")
+        || trimmed.starts_with("Command exited")
+        || trimmed.starts_with("Total output lines:")
+    {
+        return true;
+    }
+    let b0 = trimmed.as_bytes()[0];
+    if b0 == b'{' || b0 == b'[' {
+        return true;
+    }
+    trimmed.starts_with("tool_use")
+        || trimmed.starts_with("tool_result")
+        || trimmed.starts_with("<tool")
+        || trimmed.starts_with("function_call")
 }
 
 fn process_trace(
@@ -1029,9 +1147,17 @@ fn process_trace(
     keep_text: bool,
     boilerplate: &BoilerplateTable,
     keyfield_stats: &KeyfieldCorpusStats,
+    assoc: Option<&AssocModel>,
+    session_cards: Option<&HashMap<String, String>>,
 ) -> ProcessedDoc {
+    const FIRST_DISTINCT_TOKEN_BUDGET: usize = 512;
+
     // Extract deterministic zero-model per-session key terms before moving trace.steps.
     let key_terms = crate::keyfield::extract_session_key_terms(&trace, boilerplate, keyfield_stats);
+    let card_text: Option<&str> = session_cards
+        .and_then(|m| m.get(&trace.id))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
 
     let mut step_texts: Vec<String> = Vec::with_capacity(trace.steps.len());
     let mut step_hashes: Vec<u64> = Vec::with_capacity(trace.steps.len());
@@ -1041,13 +1167,57 @@ fn process_trace(
 
     for step in trace.steps {
         step_bytes += step.text.len();
-        if step.role != "user" && step.role != "system" {
+        if (step.role != "user" && step.role != "system")
+            || (is_operational_system_prose_step(&step.role, &step.text)
+                && !is_operational_system_task_step(&step.role, &step.text))
+        {
             body_total_bytes += step.text.len();
         }
         step_hashes.push(fast_bytes_hash(step.text.as_bytes()));
         step_roles.push(step.role);
         step_texts.push(step.text);
     }
+
+    // Precompute per-user-step boilerplate masks, lead user turn, and Astra folded passage groups.
+    let mut user_masks: Vec<Option<Vec<bool>>> = Vec::with_capacity(step_roles.len());
+    let mut first_distinct_step: Option<usize> = None;
+    let mut fallback_user_step: Option<usize> = None;
+
+    for (role, t) in step_roles.iter().zip(step_texts.iter()) {
+        if role == "user" {
+            let (mask, distinct_cnt) = user_step_boilerplate_mask(t, boilerplate);
+            let si = user_masks.len();
+            if first_distinct_step.is_none() && distinct_cnt >= 4 {
+                first_distinct_step = Some(si);
+            } else if fallback_user_step.is_none() && distinct_cnt >= 1 {
+                fallback_user_step = Some(si);
+            }
+            user_masks.push(Some(mask));
+        } else {
+            user_masks.push(None);
+        }
+    }
+    let has_real_user = step_roles.iter().any(|r| r == "user");
+    let mut fallback_sys_task_step: Option<usize> = None;
+    if !has_real_user {
+        for (si, (role, t)) in step_roles.iter().zip(step_texts.iter()).enumerate() {
+            if is_operational_system_task_step(role, t) {
+                fallback_sys_task_step = Some(si);
+                break;
+            }
+        }
+    }
+    let lead_user_step = first_distinct_step
+        .or(fallback_user_step)
+        .or(fallback_sys_task_step);
+    let passage_groups = extract_doc_passage_groups_with_card(
+        &step_roles,
+        &step_texts,
+        &user_masks,
+        &trace.repo,
+        card_text,
+        is_tool_like_step,
+    );
 
     // Slot 0 = first distinct cleaned user prompt + repo;
     // Slot 1 = all cleaned user turns + early assistant context + repo;
@@ -1059,24 +1229,68 @@ fn process_trace(
     let mut tf_map: FxHashMap<String, TermCounts> = FxHashMap::default();
     let mut doc_len: u32 = 0;
     let mut user_doc_len: u32 = 0;
-    let mut user_step_refs: Vec<&str> = Vec::new();
     let mut tri_bits = [0u64; TRIGRAM_SLOTS / 64];
 
     for (step_i, (role, t)) in step_roles.iter().zip(step_texts.iter()).enumerate() {
         if role == "user" {
-            user_step_refs.push(t.as_str());
+            let mask = user_masks[step_i].as_deref().unwrap_or(&[]);
+            let is_lead_turn = lead_user_step == Some(step_i);
+            let mut lead_used: usize = 0;
+            let mut tok_idx: usize = 0;
+            tokenize_primary(t, |tok| {
+                let is_tmpl = mask.get(tok_idx).copied().unwrap_or(false);
+                tok_idx += 1;
+                let is_lead =
+                    if is_lead_turn && !is_tmpl && lead_used < FIRST_DISTINCT_TOKEN_BUDGET {
+                        lead_used += 1;
+                        true
+                    } else {
+                        false
+                    };
+                let mut add_user_tok = |piece: &str| {
+                    doc_len += 1;
+                    let entry = if let Some(e) = tf_map.get_mut(piece) {
+                        e
+                    } else {
+                        tf_map.entry(piece.to_owned()).or_default()
+                    };
+                    entry.total_tf += 1;
+                    if !is_tmpl {
+                        let uw: u32 = if is_lead { 2 } else { 1 };
+                        entry.user_tf += uw;
+                        user_doc_len += uw;
+                        if is_lead {
+                            entry.chunk_tf[0] = entry.chunk_tf[0].saturating_add(1);
+                        }
+                        entry.chunk_tf[1] = entry.chunk_tf[1].saturating_add(3);
+                    }
+                };
+                add_user_tok(tok);
+                if tok.contains('_') {
+                    for part in tok.split('_') {
+                        if !part.is_empty() && part != tok {
+                            add_user_tok(part);
+                        }
+                    }
+                }
+            });
             continue;
         }
         let weight: u32 = 1;
-        let chunk_idx: Option<usize> = match role.as_str() {
-            "system" => None,
-            _ => {
-                let ci = 2 + (body_seen_bytes / bytes_per_body_chunk).min(body_chunks - 1);
-                body_seen_bytes += t.len();
-                Some(ci)
-            }
+        let is_sys = role == "system";
+        let is_op_sys_task = is_sys && !has_real_user && is_operational_system_task_step(role, t);
+        let is_op_sys_prose = is_sys
+            && !is_op_sys_task
+            && is_operational_system_prose_step(role, t);
+        let is_lead_sys_task = is_op_sys_task && lead_user_step == Some(step_i);
+        let chunk_idx: Option<usize> = if is_sys && !is_op_sys_prose {
+            None
+        } else {
+            let ci = 2 + (body_seen_bytes / bytes_per_body_chunk).min(body_chunks - 1);
+            body_seen_bytes += t.len();
+            Some(ci)
         };
-        let in_lead = step_i <= 6 && role != "system";
+        let in_lead = step_i <= 6 && (!is_sys || is_op_sys_prose);
         tokenize(t, |tok| {
             doc_len += weight;
             let entry = if let Some(e) = tf_map.get_mut(tok) {
@@ -1085,18 +1299,39 @@ fn process_trace(
                 tf_map.entry(tok.to_owned()).or_default()
             };
             entry.total_tf += weight;
-            if let Some(ci) = chunk_idx {
-                entry.chunk_tf[ci] = entry.chunk_tf[ci].saturating_add(1);
-            }
-            if in_lead {
-                entry.chunk_tf[1] = entry.chunk_tf[1].saturating_add(1);
+            if !is_op_sys_task {
+                if let Some(ci) = chunk_idx {
+                    entry.chunk_tf[ci] = entry.chunk_tf[ci].saturating_add(1);
+                }
+                if in_lead {
+                    entry.chunk_tf[1] = entry.chunk_tf[1].saturating_add(1);
+                }
             }
         });
-    }
-    if !user_step_refs.is_empty() {
-        let (dl_add, udl_add) = index_doc_user_texts(&user_step_refs, boilerplate, &mut tf_map);
-        doc_len += dl_add;
-        user_doc_len = udl_add;
+        if is_op_sys_task {
+            let cleaned = strip_system_message_labels(t);
+            let mut sys_lead_used: usize = 0;
+            tokenize(&cleaned, |tok| {
+                let is_lead = if is_lead_sys_task && sys_lead_used < FIRST_DISTINCT_TOKEN_BUDGET {
+                    sys_lead_used += 1;
+                    true
+                } else {
+                    false
+                };
+                let entry = if let Some(e) = tf_map.get_mut(tok) {
+                    e
+                } else {
+                    tf_map.entry(tok.to_owned()).or_default()
+                };
+                let uw: u32 = if is_lead { 2 } else { 1 };
+                entry.user_tf += uw;
+                user_doc_len += uw;
+                if is_lead {
+                    entry.chunk_tf[0] = entry.chunk_tf[0].saturating_add(1);
+                }
+                entry.chunk_tf[1] = entry.chunk_tf[1].saturating_add(3);
+            });
+        }
     }
     if !trace.repo.is_empty() {
         let weight: u32 = 4;
@@ -1129,6 +1364,23 @@ fn process_trace(
         }
     }
 
+    // Index optional lossless sidecar session card strictly into index fields (never docs.bin):
+    // user_tf + total_tf + HashVec slot 1 (preserving curated key_tf / key_doc_len un-diluted).
+    if let Some(card) = card_text {
+        tokenize(card, |tok| {
+            doc_len += 1;
+            user_doc_len += 1;
+            let entry = if let Some(e) = tf_map.get_mut(tok) {
+                e
+            } else {
+                tf_map.entry(tok.to_owned()).or_default()
+            };
+            entry.total_tf += 1;
+            entry.user_tf += 1;
+            entry.chunk_tf[1] = entry.chunk_tf[1].saturating_add(2);
+        });
+    }
+
     // Track distinct trigram slots present in this doc for trigram DF.
     for term in tf_map.keys() {
         for_each_trigram(term, |tri| {
@@ -1145,6 +1397,21 @@ fn process_trace(
             w &= w - 1;
         }
     }
+
+    let (sem_scales, sem_vecs_i8) = match assoc {
+        Some(a) if !a.vocab.is_empty() && a.dim > 0 && a.pc1.len() == a.dim => {
+            build_doc_sem_vecs(
+                a,
+                &step_roles,
+                &step_texts,
+                &user_masks,
+                lead_user_step,
+                &tf_map,
+                card_text,
+            )
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
 
     let mut term_shards: [Vec<(String, TermCounts)>; INV_SHARDS] = std::array::from_fn(|_| Vec::new());
     for (term, tc) in tf_map {
@@ -1167,6 +1434,9 @@ fn process_trace(
         doc_len,
         user_doc_len,
         key_doc_len,
+        passage_groups,
+        sem_scales,
+        sem_vecs_i8,
         term_shards,
         tri_slots,
         sample_text,
@@ -1192,9 +1462,16 @@ struct IngestBuilder<'a> {
     docs_writer: BufWriter<File>,
     docs_offset: u64,
     doc_ids: Vec<String>,
+    repo_intern: FxHashMap<String, u32>,
+    unique_repos: Vec<String>,
+    doc_repo_ids: Vec<u32>,
     doc_lens: Vec<u32>,
     user_doc_lens: Vec<u32>,
     key_doc_lens: Vec<u32>,
+    passage_builder: PassageIndexBuilder,
+    sem_vec_doc_ids: Vec<u32>,
+    sem_vec_scales: Vec<f32>,
+    sem_vecs_i8: Vec<i8>,
     chunk_blocks: Vec<ChunkBlockEntry>,
     doc_runs: Vec<Vec<(u32, u32)>>,
     zstd_dict: Vec<u8>,
@@ -1226,9 +1503,16 @@ impl<'a> IngestBuilder<'a> {
             docs_writer,
             docs_offset: 0,
             doc_ids: Vec::new(),
+            repo_intern: FxHashMap::default(),
+            unique_repos: Vec::new(),
+            doc_repo_ids: Vec::new(),
             doc_lens: Vec::new(),
             user_doc_lens: Vec::new(),
             key_doc_lens: Vec::new(),
+            passage_builder: PassageIndexBuilder::new(),
+            sem_vec_doc_ids: Vec::new(),
+            sem_vec_scales: Vec::new(),
+            sem_vecs_i8: Vec::new(),
             chunk_blocks: Vec::new(),
             doc_runs: Vec::new(),
             zstd_dict: Vec::new(),
@@ -1272,9 +1556,27 @@ impl<'a> IngestBuilder<'a> {
                 }
             }
             self.doc_ids.push(std::mem::take(&mut doc.id));
+            let repo_id = if let Some(&rid) = self.repo_intern.get(doc.repo.as_str()) {
+                rid
+            } else {
+                let next = self.unique_repos.len() as u32;
+                self.unique_repos.push(doc.repo.clone());
+                self.repo_intern.insert(doc.repo.clone(), next);
+                next
+            };
+            self.doc_repo_ids.push(repo_id);
             self.doc_lens.push(doc.doc_len);
             self.user_doc_lens.push(doc.user_doc_len);
             self.key_doc_lens.push(doc.key_doc_len);
+            self.passage_builder
+                .push_doc(doc_idx, std::mem::take(&mut doc.passage_groups));
+            if !doc.sem_scales.is_empty() {
+                let n_sv = doc.sem_scales.len();
+                self.sem_vec_doc_ids
+                    .extend(std::iter::repeat_n(doc_idx, n_sv));
+                self.sem_vec_scales.extend(std::mem::take(&mut doc.sem_scales));
+                self.sem_vecs_i8.extend(std::mem::take(&mut doc.sem_vecs_i8));
+            }
             self.total_dl += doc.doc_len as u64;
             if doc.user_doc_len > 0 {
                 self.total_user_dl += doc.user_doc_len as u64;
@@ -1491,6 +1793,7 @@ impl<'a> IngestBuilder<'a> {
         } else {
             1.0
         };
+        let avg_passage_dl = 0.0f32;
 
         // Flatten inverted shards and sort terms deterministically by UTF-8 byte order.
         let total_terms: usize = self.inverted_shards.iter().map(|m| m.len()).sum();
@@ -1552,10 +1855,10 @@ impl<'a> IngestBuilder<'a> {
                 kw_postings_tmp.extend(
                     postings
                         .iter()
-                        .map(|&(d, tc)| (d, tc.total_tf, tc.user_tf, tc.key_tf)),
+                        .map(|&(d, tc)| (d, tc.total_tf, tc.user_tf, tc.key_tf, 0u64)),
                 );
                 post_buf.clear();
-                encode_postings(&kw_postings_tmp, &mut post_buf);
+                encode_postings_v12(&kw_postings_tmp, false, &mut post_buf);
                 if df <= INLINE_POSTING_MAX_DF {
                     let rel = inline_arena.len() as u64;
                     inline_arena.extend_from_slice(&post_buf);
@@ -1900,26 +2203,32 @@ impl<'a> IngestBuilder<'a> {
         drop(cached_projs);
         drop(tri_pool);
 
-        // Optional corpus-learned semantic dense chunk vectors (`sem_vecs.bin`), streamed in
-        // fixed doc-stripes using global `assoc.pc1` (no docs x 9 x 128 full copy).
+        // Optional corpus-learned semantic dense passage vectors (`sem_vecs.bin`), built
+        // per-doc in parallel during `process_trace` using global `assoc.pc1`.
         let sem_vecs_opt = match self.opts.assoc.as_deref() {
             Some(assoc) if !assoc.vocab.is_empty() => {
-                Some(build_sem_vectors_for_shard(num_docs, &terms, assoc)?)
+                assoc.validate_pc1(&assoc.pc1)?;
+                let d = assoc.dim;
+                let expected_i8 = self.sem_vec_scales.len().saturating_mul(d);
+                if self.sem_vecs_i8.len() != expected_i8 {
+                    return Err(Error::Format(format!(
+                        "sem_vecs i8 length mismatch: got {}, expected {}",
+                        self.sem_vecs_i8.len(),
+                        expected_i8
+                    )));
+                }
+                Some(SemVectorsData {
+                    num_vecs: self.sem_vec_doc_ids.len() as u32,
+                    dim: d as u32,
+                    pc1: assoc.pc1.clone(),
+                    vec_doc_ids: std::mem::take(&mut self.sem_vec_doc_ids),
+                    scales: std::mem::take(&mut self.sem_vec_scales),
+                    vecs_i8: std::mem::take(&mut self.sem_vecs_i8),
+                })
             }
             _ => None,
         };
         drop(terms);
-
-        let total_vecs: usize = stripe_outputs.iter().map(|s| s.0.len()).sum();
-        let mut vec_doc_ids: Vec<u32> = Vec::with_capacity(total_vecs);
-        let mut scales: Vec<f32> = Vec::with_capacity(total_vecs);
-        let mut flat_vectors: Vec<u8> = Vec::with_capacity(total_vecs * (VEC_DIM / 2));
-        for (ids, scs, vs) in stripe_outputs {
-            vec_doc_ids.extend(ids);
-            scales.extend(scs);
-            flat_vectors.extend(vs);
-        }
-        let num_vecs = vec_doc_ids.len() as u32;
 
         // Write docs.idx, meta.bin, vectors.bin, and optional sem_vecs.bin.
         let docs_idx = DocsIndex {
@@ -1933,30 +2242,67 @@ impl<'a> IngestBuilder<'a> {
             avg_dl,
             avg_user_dl,
             avg_key_dl,
+            avg_passage_dl,
             has_user_field: true,
             has_key_field: true,
+            has_passage_field: false,
             doc_ids: self.doc_ids,
             doc_lens: self.doc_lens,
             user_doc_lens: self.user_doc_lens,
             key_doc_lens: self.key_doc_lens,
+            passage_counts: Vec::new(),
+            passage_talk_masks: Vec::new(),
+            passage_lens_q: Vec::new(),
             dict_blocks: dict_blocks.clone(),
         };
         fs::write(self.store_dir.join(META_FILE), encode_meta(&meta)?)?;
-        fs::write(
-            self.store_dir.join(VECTORS_FILE),
-            encode_vectors(
-                num_vecs,
+        let vec_path = self.store_dir.join(VECTORS_FILE);
+        if default_vectors_v12() {
+            write_vectors_blocked_streaming(
+                &vec_path,
                 VEC_DIM as u32,
                 &trigram_idf,
-                &vec_doc_ids,
-                &scales,
-                &flat_vectors,
-            )?,
-        )?;
+                stripe_outputs,
+                default_vec_block_docs(),
+            )?;
+        } else {
+            let total_vecs: usize = stripe_outputs.iter().map(|s| s.0.len()).sum();
+            let mut vec_doc_ids: Vec<u32> = Vec::with_capacity(total_vecs);
+            let mut scales: Vec<f32> = Vec::with_capacity(total_vecs);
+            let mut flat_vectors: Vec<u8> = Vec::with_capacity(total_vecs * (VEC_DIM / 2));
+            for (ids, scs, vs) in stripe_outputs {
+                vec_doc_ids.extend(ids);
+                scales.extend(scs);
+                flat_vectors.extend(vs);
+            }
+            let num_vecs = vec_doc_ids.len() as u32;
+            fs::write(
+                &vec_path,
+                encode_vectors_v11(
+                    num_vecs,
+                    VEC_DIM as u32,
+                    &trigram_idf,
+                    &vec_doc_ids,
+                    &scales,
+                    &flat_vectors,
+                )?,
+            )?;
+        }
         if let Some(sem_vecs) = sem_vecs_opt {
             fs::write(
                 self.store_dir.join(SEM_VECS_FILE),
                 encode_sem_vectors(&sem_vecs)?,
+            )?;
+        }
+        let passage_index = self.passage_builder.finish(num_docs);
+        fs::write(
+            self.store_dir.join(PASSAGES_FILE),
+            encode_passage_index(&passage_index)?,
+        )?;
+        if self.unique_repos.iter().any(|r| !r.is_empty()) {
+            fs::write(
+                self.store_dir.join(REPOS_FILE),
+                encode_repos_indexed(&self.unique_repos, &self.doc_repo_ids)?,
             )?;
         }
 
@@ -2031,9 +2377,9 @@ pub fn ingest(
         .as_deref()
         .expect("boilerplate initialized");
     let empty_kf = KeyfieldCorpusStats::default();
-    let kf_ref: &KeyfieldCorpusStats = eff_opts
-        .assoc
-        .as_deref()
+    let assoc_ref: Option<&AssocModel> = eff_opts.assoc.as_deref();
+    let cards_ref: Option<&HashMap<String, String>> = eff_opts.session_cards.as_deref();
+    let kf_ref: &KeyfieldCorpusStats = assoc_ref
         .map(|a| &a.keyfield_stats)
         .unwrap_or(&empty_kf);
 
@@ -2072,7 +2418,7 @@ pub fn ingest(
                 let global_idx = batch_start + i;
                 let keep = options.verify_roundtrip
                     && (global_idx < SAMPLE_HEAD || i + SAMPLE_TAIL >= batch_len);
-                process_trace(trace, keep, bp_ref, kf_ref)
+                process_trace(trace, keep, bp_ref, kf_ref, assoc_ref, cards_ref)
             })
             .collect();
         #[cfg(not(feature = "parallel"))]
@@ -2083,7 +2429,7 @@ pub fn ingest(
                 let global_idx = batch_start + i;
                 let keep = options.verify_roundtrip
                     && (global_idx < SAMPLE_HEAD || i + SAMPLE_TAIL >= batch_len);
-                process_trace(trace, keep, bp_ref, kf_ref)
+                process_trace(trace, keep, bp_ref, kf_ref, assoc_ref, cards_ref)
             })
             .collect();
 
@@ -2130,9 +2476,9 @@ pub fn ingest_jsonl(
         .as_deref()
         .expect("boilerplate initialized");
     let empty_kf = KeyfieldCorpusStats::default();
-    let kf_ref: &KeyfieldCorpusStats = eff_opts
-        .assoc
-        .as_deref()
+    let assoc_ref: Option<&AssocModel> = eff_opts.assoc.as_deref();
+    let cards_ref: Option<&HashMap<String, String>> = eff_opts.session_cards.as_deref();
+    let kf_ref: &KeyfieldCorpusStats = assoc_ref
         .map(|a| &a.keyfield_stats)
         .unwrap_or(&empty_kf);
     let input_file = File::open(input_path)?;
@@ -2188,7 +2534,7 @@ pub fn ingest_jsonl(
                 let keep = eff_opts.verify_roundtrip
                     && (global_idx < SAMPLE_HEAD || i + SAMPLE_TAIL >= batch_len);
                 let trace = parse_jsonl_trace(line)?;
-                Ok(process_trace(trace, keep, bp_ref, kf_ref))
+                Ok(process_trace(trace, keep, bp_ref, kf_ref, assoc_ref, cards_ref))
             };
 
             #[cfg(feature = "parallel")]
@@ -2318,6 +2664,13 @@ fn finalize_sharded_root(
         total_input_bytes,
         has_routing: true,
         has_assoc: assoc_bytes > 0,
+        has_passages: shard_entries
+            .iter()
+            .all(|s| store_dir.join(&s.name).join(PASSAGES_FILE).exists())
+            || (total_user_docs > 0
+                && !shard_entries
+                    .iter()
+                    .any(|s| store_dir.join(&s.name).exists())),
         shards: shard_entries,
     };
     let manifest_json = manifest.to_json_pretty()?;
@@ -2365,10 +2718,9 @@ pub fn ingest_reader_single_shard<R: Read + Send>(
         )
     })?;
     let empty_kf = KeyfieldCorpusStats::default();
-    let kf_ref: &KeyfieldCorpusStats = options
-        .ingest
-        .assoc
-        .as_deref()
+    let assoc_ref: Option<&AssocModel> = options.ingest.assoc.as_deref();
+    let cards_ref: Option<&HashMap<String, String>> = options.ingest.session_cards.as_deref();
+    let kf_ref: &KeyfieldCorpusStats = assoc_ref
         .map(|a| &a.keyfield_stats)
         .unwrap_or(&empty_kf);
     let t0 = Instant::now();
@@ -2428,7 +2780,7 @@ pub fn ingest_reader_single_shard<R: Read + Send>(
                 let keep = options.ingest.verify_roundtrip
                     && (shard_local_idx < SAMPLE_HEAD || i + SAMPLE_TAIL >= chunk_len);
                 let trace = parse_jsonl_trace(line)?;
-                Ok(process_trace(trace, keep, bp_ref, kf_ref))
+                Ok(process_trace(trace, keep, bp_ref, kf_ref, assoc_ref, cards_ref))
             };
 
             #[cfg(feature = "parallel")]
@@ -2775,10 +3127,9 @@ pub fn ingest_reader_sharded<R: Read + Send>(
 
         let mut builder: Option<IngestBuilder<'_>> = None;
         let empty_kf = KeyfieldCorpusStats::default();
-        let kf_ref: &KeyfieldCorpusStats = options
-            .ingest
-            .assoc
-            .as_deref()
+        let assoc_ref: Option<&AssocModel> = options.ingest.assoc.as_deref();
+        let cards_ref: Option<&HashMap<String, String>> = options.ingest.session_cards.as_deref();
+        let kf_ref: &KeyfieldCorpusStats = assoc_ref
             .map(|a| &a.keyfield_stats)
             .unwrap_or(&empty_kf);
         bp_ref.save(store_dir.join(BOILERPLATE_FILE))?;
@@ -2798,7 +3149,7 @@ pub fn ingest_reader_sharded<R: Read + Send>(
                 let keep = options.ingest.verify_roundtrip
                     && (shard_local_idx < SAMPLE_HEAD || i + SAMPLE_TAIL >= chunk_len);
                 let trace = parse_jsonl_trace(line)?;
-                Ok(process_trace(trace, keep, bp_ref, kf_ref))
+                Ok(process_trace(trace, keep, bp_ref, kf_ref, assoc_ref, cards_ref))
             };
 
             #[cfg(feature = "parallel")]
@@ -2991,10 +3342,9 @@ pub fn ingest_sharded(
         .as_deref()
         .expect("boilerplate initialized");
     let empty_kf = KeyfieldCorpusStats::default();
-    let kf_ref: &KeyfieldCorpusStats = eff_opts
-        .ingest
-        .assoc
-        .as_deref()
+    let assoc_ref: Option<&AssocModel> = eff_opts.ingest.assoc.as_deref();
+    let cards_ref: Option<&HashMap<String, String>> = eff_opts.ingest.session_cards.as_deref();
+    let kf_ref: &KeyfieldCorpusStats = assoc_ref
         .map(|a| &a.keyfield_stats)
         .unwrap_or(&empty_kf);
     bp_ref.save(store_dir.join(BOILERPLATE_FILE))?;
@@ -3064,7 +3414,7 @@ pub fn ingest_sharded(
                 let shard_local_idx = shard_doc_base + i;
                 let keep = options.ingest.verify_roundtrip
                     && (shard_local_idx < SAMPLE_HEAD || i + SAMPLE_TAIL >= batch_len);
-                process_trace(trace, keep, bp_ref, kf_ref)
+                process_trace(trace, keep, bp_ref, kf_ref, assoc_ref, cards_ref)
             })
             .collect();
         #[cfg(not(feature = "parallel"))]
@@ -3075,7 +3425,7 @@ pub fn ingest_sharded(
                 let shard_local_idx = shard_doc_base + i;
                 let keep = options.ingest.verify_roundtrip
                     && (shard_local_idx < SAMPLE_HEAD || i + SAMPLE_TAIL >= batch_len);
-                process_trace(trace, keep, bp_ref, kf_ref)
+                process_trace(trace, keep, bp_ref, kf_ref, assoc_ref, cards_ref)
             })
             .collect();
 
@@ -3186,154 +3536,374 @@ pub fn ingest_sharded(
     )
 }
 
-/// Build compact SIF-debiased learned dense vectors (`sem_vecs.bin`) for every non-empty chunk
-/// slot (0..8) plus a 9th whole-document cleaned summary slot using `assoc` and its global `pc1`.
+/// Build complementary SIF-debiased semantic vectors (`sem_vecs.bin`) for one document:
+///   1. All 9 baseline anchor/coarse slots (`lead_user`, `user_all+early`, `whole_doc`, and
+///      the 6 coarse body chunks `chunk_tf[2..8]`) at full `1.0x` scale — guaranteeing zero
+///      regression on lead-turn (`r4`) and coarse topical matches.
+///   2. Up to `MAX_SEM_PASSAGES` (`16`) medium-coarse chronological exchange/passage vectors
+///      (`>= 250` in-vocab tokens, user turns weighted 3x and starting fresh exchange boundaries,
+///      prose steps unclipped, giant >24 KB tool steps head+tail bounded, `0.15` adjacent
+///      smoothing) scaled by `SEM_PASSAGE_SCALE` (`0.95`) so fine passages only win max-cosine
+///      when they clearly beat the coarse anchors without inflating distractor max-variance.
 ///
-/// Streams in fixed doc-stripes (`SEM_STRIPE_DOCS = 2048`) with a single reused ~9.4 MiB flat f32
-/// buffer instead of allocating `docs x 9 x 128` twice.
-fn build_sem_vectors_for_shard(
-    num_docs: u32,
-    terms: &[(String, Vec<(u32, TermCounts)>)],
+/// Every vector sums in ascending `vid` order for 100% deterministic parallel==serial byte identity.
+fn build_doc_sem_vecs(
     assoc: &AssocModel,
-) -> Result<SemVectorsData> {
+    step_roles: &[String],
+    step_texts: &[String],
+    user_masks: &[Option<Vec<bool>>],
+    _lead_user_step: Option<usize>,
+    tf_map: &FxHashMap<String, TermCounts>,
+    session_card: Option<&str>,
+) -> (Vec<f32>, Vec<i8>) {
     use crate::text::quantize_i8;
-    const SEM_SLOTS: usize = VEC_CHUNKS_PER_DOC + 1; // 8 chunks + 1 whole-doc summary
-    const SEM_STRIPE_DOCS: usize = 2048;
+
+    const MAX_SEM_PASSAGES: usize = 16;
+    const SEM_PASSAGE_MIN_TOKS: usize = 250;
+    const SEM_PASSAGE_SMOOTH: f32 = 0.15;
+    const SEM_PASSAGE_SCALE: f32 = 0.95;
+    const SEM_TOOL_HEAD_BYTES: usize = 16_384;
+    const SEM_TOOL_TAIL_BYTES: usize = 8_192;
 
     let d = assoc.dim;
-    assoc.validate_pc1(&assoc.pc1)?;
     let pc1 = &assoc.pc1;
-    let n_docs = num_docs as usize;
-    if n_docs == 0 || d == 0 {
-        return Ok(SemVectorsData {
-            num_vecs: 0,
-            dim: d as u32,
-            pc1: pc1.clone(),
-            vec_doc_ids: Vec::new(),
-            scales: Vec::new(),
-            vecs_i8: Vec::new(),
-        });
-    }
+    let eff_total = assoc.total_docs.max(1);
 
-    // Pre-filter to vocabulary terms once (postings are already sorted ascending by doc_idx).
-    let mut vocab_terms: Vec<(usize, f32, &[(u32, TermCounts)])> =
-        Vec::with_capacity(assoc.vocab.len().min(terms.len()));
-    let eff_total = assoc.total_docs.max(num_docs);
-    for (term, postings) in terms {
+    let mut out_scales: Vec<f32> = Vec::with_capacity(24);
+    let mut out_i8: Vec<i8> = Vec::with_capacity(24 * d);
+    let mut acc = vec![0.0f32; d];
+    let mut qbuf = vec![0i8; d];
+
+    // Finalize raw weighted mean vector: subtract global pc1, L2-normalize, quantize to i8.
+    let emit_vec = |v: &mut [f32],
+                    scale_mult: f32,
+                    qbuf: &mut [i8],
+                    out_scales: &mut Vec<f32>,
+                    out_i8: &mut Vec<i8>| {
+        let mut proj = 0.0f32;
+        for i in 0..d {
+            proj += v[i] * pc1[i];
+        }
+        for i in 0..d {
+            v[i] -= proj * pc1[i];
+        }
+        if l2_normalize_slice(v) <= 1e-12 {
+            return;
+        }
+        let sc = quantize_i8(v, qbuf) * scale_mult;
+        out_scales.push(sc);
+        out_i8.extend_from_slice(qbuf);
+    };
+
+    // Build un-normalized mean vector from ascending-vid `(vid, weight)` pairs.
+    let build_mean_from_weighted = |pairs: &[(usize, f32)], dst: &mut [f32]| -> bool {
+        dst.fill(0.0);
+        let mut wsum = 0.0f32;
+        for &(vid, w) in pairs {
+            if w <= 0.0 {
+                continue;
+            }
+            let (tv_i8, tsc) = assoc.term_vec_i8(vid);
+            if tsc == 0.0 {
+                continue;
+            }
+            let factor = w * tsc;
+            for i in 0..d {
+                dst[i] += (tv_i8[i] as f32) * factor;
+            }
+            wsum += w;
+        }
+        if wsum <= 1e-12 {
+            return false;
+        }
+        let inv = 1.0 / wsum;
+        for x in dst.iter_mut() {
+            *x *= inv;
+        }
+        true
+    };
+
+    // 1. Baseline 9 anchor/coarse slots: chunk_tf[0..8] + whole_doc (full 1.0x scale).
+    const BASE_SLOTS: usize = VEC_CHUNKS_PER_DOC + 1;
+    let mut slot_pairs: [Vec<(usize, f32)>; BASE_SLOTS] = std::array::from_fn(|_| Vec::new());
+    for (term, tc) in tf_map {
         let Some(vid) = assoc.term_id(term) else {
             continue;
         };
         let t_idf = idf(eff_total, assoc.vocab_df[vid]);
-        if t_idf <= 0.0 || postings.is_empty() {
+        if t_idf <= 0.0 {
             continue;
         }
-        vocab_terms.push((vid, t_idf, postings.as_slice()));
+        for c in 0..VEC_CHUNKS_PER_DOC {
+            let ctf = tc.chunk_tf[c];
+            if ctf > 0 {
+                slot_pairs[c].push((vid, (1.0 + (ctf as f32).ln()) * t_idf));
+            }
+        }
+        let whole_tf = tc.total_tf as f32 + 2.5 * (tc.user_tf as f32);
+        if whole_tf > 0.0 {
+            slot_pairs[VEC_CHUNKS_PER_DOC].push((vid, (1.0 + whole_tf.ln()) * t_idf));
+        }
+    }
+    for pairs in &mut slot_pairs {
+        if pairs.is_empty() {
+            continue;
+        }
+        pairs.sort_unstable_by_key(|x| x.0);
+        if build_mean_from_weighted(pairs, &mut acc) {
+            emit_vec(&mut acc, 1.0, &mut qbuf, &mut out_scales, &mut out_i8);
+        }
     }
 
-    let stripe_cap = SEM_STRIPE_DOCS.min(n_docs);
-    let mut stripe_vecs = vec![0.0f32; stripe_cap * SEM_SLOTS * d];
-    let mut stripe_wsum = vec![0.0f32; stripe_cap * SEM_SLOTS];
-    let mut tv_f = vec![0.0f32; d];
-    let mut qbuf = vec![0i8; d];
+    // 2. Chronological exchange/passage vectors (<= MAX_SEM_PASSAGES, scaled by SEM_PASSAGE_SCALE).
+    let mut stream: Vec<(u32, u8)> = Vec::with_capacity(1024);
+    let mut exchange_boundaries: Vec<usize> = Vec::new();
+    let mut turn_vids: Vec<u32> = Vec::new();
 
-    let est_vecs = n_docs.saturating_mul(6);
-    let mut vec_doc_ids = Vec::with_capacity(est_vecs);
-    let mut scales = Vec::with_capacity(est_vecs);
-    let mut vecs_i8 = Vec::with_capacity(est_vecs.saturating_mul(d));
-
-    let mut stripe_lo = 0usize;
-    while stripe_lo < n_docs {
-        let stripe_hi = (stripe_lo + SEM_STRIPE_DOCS).min(n_docs);
-        let stripe_n = stripe_hi - stripe_lo;
-        let active_slots = stripe_n * SEM_SLOTS;
-        stripe_vecs[..active_slots * d].fill(0.0);
-        stripe_wsum[..active_slots].fill(0.0);
-
-        for &(vid, t_idf, postings) in &vocab_terms {
-            let start = postings.partition_point(|&(di, _)| (di as usize) < stripe_lo);
-            if start >= postings.len() || (postings[start].0 as usize) >= stripe_hi {
-                continue;
-            }
-            let (tv_i8, tsc) = assoc.term_vec_i8(vid);
-            for i in 0..d {
-                tv_f[i] = (tv_i8[i] as f32) * tsc;
-            }
-            for &(doc_u32, tc) in &postings[start..] {
-                let di = doc_u32 as usize;
-                if di >= stripe_hi {
-                    break;
+    for (step_i, (role, text)) in step_roles.iter().zip(step_texts.iter()).enumerate() {
+        if text.is_empty() || (role == "system" && !is_operational_system_prose_step(role, text)) {
+            continue;
+        }
+        if is_operational_system_task_step(role, text) {
+            let step_start = stream.len();
+            turn_vids.clear();
+            let cleaned = strip_system_message_labels(text);
+            tokenize(&cleaned, |tok| {
+                if let Some(vid) = assoc.term_id(tok) {
+                    let v32 = vid as u32;
+                    stream.push((v32, 3));
+                    turn_vids.push(v32);
                 }
-                let local_d = di - stripe_lo;
-                let slot_base = local_d * SEM_SLOTS;
-                for c in 0..VEC_CHUNKS_PER_DOC {
-                    let ctf = tc.chunk_tf[c];
-                    if ctf == 0 {
-                        continue;
+            });
+            if turn_vids.len() >= 4 && step_start > 0 {
+                turn_vids.sort_unstable();
+                let mut uniq = 0usize;
+                let mut prev = u32::MAX;
+                for &v in &turn_vids {
+                    if v != prev {
+                        uniq += 1;
+                        prev = v;
                     }
-                    let w = (1.0 + (ctf as f32).ln()) * t_idf;
-                    let si = slot_base + c;
-                    let dst = &mut stripe_vecs[si * d..(si + 1) * d];
-                    for i in 0..d {
-                        dst[i] += w * tv_f[i];
-                    }
-                    stripe_wsum[si] += w;
                 }
-                let whole_tf = tc.total_tf as f32 + 2.5 * (tc.user_tf as f32);
-                if whole_tf > 0.0 {
-                    let w = (1.0 + whole_tf.ln()) * t_idf;
-                    let si = slot_base + VEC_CHUNKS_PER_DOC;
-                    let dst = &mut stripe_vecs[si * d..(si + 1) * d];
-                    for i in 0..d {
-                        dst[i] += w * tv_f[i];
+                if uniq >= 4 {
+                    exchange_boundaries.push(step_start);
+                }
+            }
+            continue;
+        }
+        if role == "user" {
+            let mask = user_masks[step_i].as_deref().unwrap_or(&[]);
+            let step_start = stream.len();
+            turn_vids.clear();
+            let mut tok_idx = 0usize;
+            tokenize_primary(text, |tok| {
+                let is_tmpl = mask.get(tok_idx).copied().unwrap_or(false);
+                tok_idx += 1;
+                if is_tmpl {
+                    return;
+                }
+                if let Some(vid) = assoc.term_id(tok) {
+                    let v32 = vid as u32;
+                    stream.push((v32, 3));
+                    turn_vids.push(v32);
+                }
+                if tok.contains('_') {
+                    for part in tok.split('_') {
+                        if !part.is_empty() && part != tok {
+                            if let Some(vid) = assoc.term_id(part) {
+                                let v32 = vid as u32;
+                                stream.push((v32, 3));
+                                turn_vids.push(v32);
+                            }
+                        }
                     }
-                    stripe_wsum[si] += w;
+                }
+            });
+            if turn_vids.len() >= 4 && step_start > 0 {
+                turn_vids.sort_unstable();
+                let mut uniq = 0usize;
+                let mut prev = u32::MAX;
+                for &v in &turn_vids {
+                    if v != prev {
+                        uniq += 1;
+                        prev = v;
+                    }
+                }
+                if uniq >= 4 {
+                    exchange_boundaries.push(step_start);
+                }
+            }
+            continue;
+        }
+
+        // Keep prose steps unclipped (critical for long single-step assistant replies);
+        // bound only giant tool dumps (>24 KB) to head 16 KB + tail 8 KB.
+        let mut emit_body_slice = |slice: &str| {
+            tokenize(slice, |tok| {
+                if let Some(vid) = assoc.term_id(tok) {
+                    stream.push((vid as u32, 1));
+                }
+            });
+        };
+        if is_tool_like_step(role, text) && text.len() > SEM_TOOL_HEAD_BYTES + SEM_TOOL_TAIL_BYTES {
+            let mut h_end = SEM_TOOL_HEAD_BYTES.min(text.len());
+            while h_end > 0 && !text.is_char_boundary(h_end) {
+                h_end -= 1;
+            }
+            let mut t_start = text.len().saturating_sub(SEM_TOOL_TAIL_BYTES);
+            while t_start < text.len() && !text.is_char_boundary(t_start) {
+                t_start += 1;
+            }
+            emit_body_slice(&text[..h_end]);
+            if t_start > h_end {
+                emit_body_slice(&text[t_start..]);
+            }
+        } else {
+            emit_body_slice(text);
+        }
+    }
+
+    // Only emit chronological exchange passages when the session has >= 2 passages worth of tokens
+    // or at least one mid-session exchange boundary (very short docs are covered by the 9 base slots).
+    let n_toks = stream.len();
+    if n_toks >= SEM_PASSAGE_MIN_TOKS || (n_toks >= 80 && !exchange_boundaries.is_empty()) {
+        let target = (n_toks / MAX_SEM_PASSAGES).max(SEM_PASSAGE_MIN_TOKS);
+        let half_target = (target / 2).max(40);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(MAX_SEM_PASSAGES + 4);
+        let mut span_start = 0usize;
+        let mut b_idx = 0usize;
+        while b_idx < exchange_boundaries.len() && exchange_boundaries[b_idx] == 0 {
+            b_idx += 1;
+        }
+        let mut cur = 0usize;
+        while cur < n_toks {
+            if b_idx < exchange_boundaries.len() && cur == exchange_boundaries[b_idx] {
+                b_idx += 1;
+                if cur > span_start && cur - span_start >= half_target {
+                    spans.push((span_start, cur));
+                    span_start = cur;
+                }
+            }
+            cur += 1;
+            if cur - span_start >= target {
+                spans.push((span_start, cur));
+                span_start = cur;
+                while b_idx < exchange_boundaries.len() && exchange_boundaries[b_idx] <= cur {
+                    b_idx += 1;
                 }
             }
         }
-
-        // Subtract global `pc1`, L2-normalize, quantize to i8, and append directly.
-        for local_d in 0..stripe_n {
-            let doc_id = (stripe_lo + local_d) as u32;
-            let slot_base = local_d * SEM_SLOTS;
-            for c in 0..SEM_SLOTS {
-                let si = slot_base + c;
-                let wsum = stripe_wsum[si];
-                if wsum <= 1e-12 {
-                    continue;
+        if span_start < n_toks {
+            if let Some(last) = spans.last_mut() {
+                if n_toks - span_start < (target / 3).max(24) {
+                    last.1 = n_toks;
+                } else {
+                    spans.push((span_start, n_toks));
                 }
-                let v = &mut stripe_vecs[si * d..(si + 1) * d];
-                let inv = 1.0 / wsum;
-                for x in v.iter_mut() {
-                    *x *= inv;
-                }
-                let mut proj = 0.0f32;
-                for i in 0..d {
-                    proj += v[i] * pc1[i];
-                }
-                for i in 0..d {
-                    v[i] -= proj * pc1[i];
-                }
-                if l2_normalize_slice(v) <= 1e-12 {
-                    continue;
-                }
-                let sc = quantize_i8(v, &mut qbuf);
-                vec_doc_ids.push(doc_id);
-                scales.push(sc);
-                vecs_i8.extend_from_slice(&qbuf);
+            } else {
+                spans.push((span_start, n_toks));
             }
         }
+        while spans.len() > MAX_SEM_PASSAGES {
+            let mut best_i = 0usize;
+            let mut best_len = usize::MAX;
+            for i in 0..(spans.len() - 1) {
+                let comb = spans[i + 1].1 - spans[i].0;
+                if comb < best_len {
+                    best_len = comb;
+                    best_i = i;
+                }
+            }
+            spans[best_i].1 = spans[best_i + 1].1;
+            spans.remove(best_i + 1);
+        }
 
-        stripe_lo = stripe_hi;
+        if spans.len() >= 2 {
+            let mut raw_vecs: Vec<Vec<f32>> = Vec::with_capacity(spans.len());
+            let mut weighted: Vec<(usize, f32)> = Vec::with_capacity(256);
+            for (lo, hi) in spans {
+                let slice = &mut stream[lo..hi];
+                slice.sort_unstable_by_key(|x| x.0);
+                weighted.clear();
+                let mut cur_v = slice[0].0;
+                let mut cur_w = slice[0].1 as u32;
+                for &(v, w) in &slice[1..] {
+                    if v == cur_v {
+                        cur_w += w as u32;
+                    } else {
+                        let vid = cur_v as usize;
+                        let t_idf = idf(eff_total, assoc.vocab_df[vid]);
+                        if t_idf > 0.0 {
+                            weighted.push((vid, (1.0 + (cur_w as f32).ln()) * t_idf));
+                        }
+                        cur_v = v;
+                        cur_w = w as u32;
+                    }
+                }
+                let vid = cur_v as usize;
+                let t_idf = idf(eff_total, assoc.vocab_df[vid]);
+                if t_idf > 0.0 {
+                    weighted.push((vid, (1.0 + (cur_w as f32).ln()) * t_idf));
+                }
+                let mut rv = vec![0.0f32; d];
+                if build_mean_from_weighted(&weighted, &mut rv) {
+                    raw_vecs.push(rv);
+                }
+            }
+
+            let m = raw_vecs.len();
+            for p in 0..m {
+                acc.copy_from_slice(&raw_vecs[p]);
+                if SEM_PASSAGE_SMOOTH > 0.0 && m >= 2 {
+                    if p > 0 {
+                        let prev = &raw_vecs[p - 1];
+                        for i in 0..d {
+                            acc[i] += SEM_PASSAGE_SMOOTH * prev[i];
+                        }
+                    }
+                    if p + 1 < m {
+                        let next = &raw_vecs[p + 1];
+                        for i in 0..d {
+                            acc[i] += SEM_PASSAGE_SMOOTH * next[i];
+                        }
+                    }
+                }
+                emit_vec(&mut acc, SEM_PASSAGE_SCALE, &mut qbuf, &mut out_scales, &mut out_i8);
+            }
+        }
     }
 
-    Ok(SemVectorsData {
-        num_vecs: vec_doc_ids.len() as u32,
-        dim: d as u32,
-        pc1: pc1.clone(),
-        vec_doc_ids,
-        scales,
-        vecs_i8,
-    })
+    // 3. Optional dedicated sidecar session-card vector at the tail (scale 1.0) so card
+    // semantics boost doc-level max-cosine without disturbing base anchors or passage slices.
+    if let Some(card) = session_card {
+        let mut card_tf: FxHashMap<usize, u32> = FxHashMap::default();
+        tokenize(card, |tok| {
+            if let Some(vid) = assoc.term_id(tok) {
+                *card_tf.entry(vid).or_insert(0) += 1;
+            }
+        });
+        if !card_tf.is_empty() {
+            let mut card_pairs: Vec<(usize, f32)> = card_tf
+                .into_iter()
+                .filter_map(|(vid, tf)| {
+                    let t_idf = idf(eff_total, assoc.vocab_df[vid]);
+                    if t_idf > 0.0 {
+                        Some((vid, (1.0 + (tf as f32).ln()) * t_idf))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !card_pairs.is_empty() {
+                card_pairs.sort_unstable_by_key(|x| x.0);
+                if build_mean_from_weighted(&card_pairs, &mut acc) {
+                    emit_vec(&mut acc, 1.0, &mut qbuf, &mut out_scales, &mut out_i8);
+                }
+            }
+        }
+    }
+
+    (out_scales, out_i8)
 }
 
 fn dir_total_bytes(dir: &Path) -> Result<u64> {
@@ -3348,4 +3918,101 @@ fn dir_total_bytes(dir: &Path) -> Result<u64> {
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod system_prose_tests {
+    use super::*;
+
+    #[test]
+    fn operational_system_prose_classifier_separates_envelopes_and_shell_dumps() {
+        assert!(!is_operational_system_prose_step(
+            "system",
+            "<skills_instructions>\n## Skills"
+        ));
+        assert!(!is_operational_system_prose_step(
+            "system",
+            "You are Codex, an agent based on GPT-6."
+        ));
+        assert!(!is_operational_system_prose_step(
+            "system",
+            "You are Grok 4.7 released by xAI."
+        ));
+        assert!(!is_operational_system_prose_step(
+            "system",
+            "Script completed\nWall time 1.2 seconds\nOutput: ok"
+        ));
+        assert!(!is_operational_system_prose_step(
+            "system",
+            "Wall time: 1.5 seconds\nOutput: ok"
+        ));
+        assert!(!is_operational_system_prose_step(
+            "system",
+            "{\"agents\":[{\"agent_name\":\"/root\"}]}"
+        ));
+        assert!(!is_operational_system_prose_step("user", "hello"));
+
+        let nt = "Message Type: NEW_TASK\nTask name: /root/o6_independent_review\nSender: /root\nPayload:\nAudit spool journal commits.";
+        assert!(is_operational_system_task_step("system", nt));
+        assert!(is_operational_system_prose_step("system", nt));
+        let cleaned = strip_system_message_labels(nt);
+        assert!(cleaned.contains("o6_independent_review"));
+        assert!(cleaned.contains("Audit spool journal commits."));
+        assert!(!cleaned.contains("Message Type"));
+        assert!(!cleaned.contains("Payload"));
+
+        let reply = "**NOT READY** for O6 implementation acceptance. Reviewed 21 paths.";
+        assert!(!is_operational_system_task_step("system", reply));
+        assert!(is_operational_system_prose_step("system", reply));
+    }
+
+    #[test]
+    fn subagent_trace_without_user_role_recovers_task_and_prose_in_all_legs() {
+        let trace = Trace {
+            id: "subagent-1".into(),
+            repo: "micro".into(),
+            steps: vec![
+                Step {
+                    role: "system".into(),
+                    text: "<multi_agent_role>You are an agent in a team.</multi_agent_role>".into(),
+                },
+                Step {
+                    role: "system".into(),
+                    text: "Message Type: NEW_TASK\nTask name: /root/o6_independent_review\nSender: /root\nPayload:\nInspect o6 spool journal commits.".into(),
+                },
+                Step {
+                    role: "system".into(),
+                    text: "Script completed\nWall time 1.0 seconds\nOutput:\nnoisy_shell_blob_token".into(),
+                },
+                Step {
+                    role: "system".into(),
+                    text: "Verified o6 spool journal commits and found two regression blockers.".into(),
+                },
+            ],
+        };
+        let doc = process_trace(
+            trace,
+            false,
+            &BoilerplateTable::empty(),
+            &KeyfieldCorpusStats::default(),
+            None,
+            None,
+        );
+        assert!(doc.user_doc_len > 0, "user-less subagent must populate fallback user_doc_len");
+        assert!(doc.key_doc_len > 0, "user-less subagent must populate key_doc_len");
+        assert!(
+            doc.passage_groups.group_meta.iter().any(|&m| (m & 0x03) == crate::passage::GROUP_FLAG_USER),
+            "NEW_TASK must emit a USER passage group"
+        );
+        assert!(
+            doc.passage_groups.group_meta.iter().any(|&m| (m & 0x03) == crate::passage::GROUP_FLAG_PROSE),
+            "operational system reply must emit a PROSE passage group"
+        );
+        // Raw Script completed shell dump must NOT appear in passages.bin
+        let shell_fp = crate::passage::passage_term_fp(&crate::passage::fold_inflection("noisy_shell_blob_token"));
+        assert!(
+            !doc.passage_groups.group_fps.iter().any(|g| g.iter().any(|&(fp, _)| fp == shell_fp)),
+            "raw Script completed shell dump must remain excluded from passage groups"
+        );
+    }
 }

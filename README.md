@@ -25,12 +25,20 @@ For any other MCP client, the command is `npx -y excellentdb mcp`, over stdio. L
 
 | Tool | What it does |
 | --- | --- |
-| `log_append` | Saves turns to a session. Synced to disk before it returns. |
-| `log_search` | Finds past turns by keyword, meaning or both, newest included. |
-| `log_read` | Opens an entry or a whole session, exactly as logged. |
-| `log_sessions` | Lists sessions, newest first. |
+| `log_append` | Saves turns to a session, with optional `repo`, `author`, `agent`, and `tags`. Synced to disk before it returns. |
+| `log_search` | Finds live turns by keyword, meaning or both, with metadata and time filters and optional `explain`. |
+| `log_read` | Opens an entry or a whole session, verbatim after any redactions. |
+| `log_sessions` | Lists live sessions newest first, with metadata and time filters. |
+| `log_sql` | Runs a read-only SQL `SELECT` over `entries`, `sessions`, or `turns`. |
+| `log_schema` | Returns tables, columns, filters, SQL grammar, and live projects, repos, agents, and tags. |
+| `log_stats` | Shows live counts, tombstones, redactions, compression ratio, and disk usage. |
+| `log_health` | Checks the lifecycle hash chain, shards, manifest, and tombstones. |
+| `log_forget` | Hides an entry, session, prefix, or search match from reads and queries right away. |
+| `log_redact` | Replaces a turn or exact secret text with `[REDACTED]` right away. |
+| `log_supersede` | Marks an older entry or session as replaced by a newer one while keeping provenance. |
+| `log_compact` | Rewrites files on disk to purge forgotten, expired, and redacted bytes. |
 
-`--read-only` removes the write tool. `--project NAME` keeps an agent inside one project.
+`--read-only` removes all write and lifecycle tools. `--project NAME` keeps an agent inside one project.
 
 ### As a plugin
 
@@ -67,6 +75,40 @@ it adds the turns that are new.
 
 **Before you import:** agent logs can hold passwords, keys and private code, and ExcellentDB keeps text as it finds it.
 The store's folder is readable only by you, but it isn't encrypted. Nothing is sent anywhere.
+
+## Filter, query and inspect
+
+`search`, `sessions`, `explain`, and `export` accept metadata and time filters: `--project`, `--repo` (exact or
+prefix), `--author`, `--agent`, `--tag` (repeatable), `--since`, and `--until` (ISO-8601 dates, relative windows like
+`7d` or `24h`, or Unix milliseconds).
+
+```bash
+excellentdb search --q "retry limit" --repo org/ --agent claude --since 7d
+excellentdb explain --q "retry limit" --mode hybrid
+excellentdb sql "SELECT agent, COUNT(*) FROM sessions WHERE ts >= '2026-12-01' GROUP BY agent ORDER BY count DESC"
+excellentdb schema --json
+excellentdb stats
+excellentdb health
+excellentdb export --project checkout --format jsonl --out checkout.jsonl
+```
+
+`sql` runs read-only `SELECT` queries over `entries`, `sessions`, and `turns`. `explain` shows the BM25 and vector
+scores, matched terms, filter checks, and supersede links for each hit. `schema`, `stats`, `health`, and `export` all
+honor forgotten, expired, and redacted entries.
+
+## Forget, redact, supersede and compact
+
+```bash
+excellentdb forget --session old-session --reason "removed"
+excellentdb redact --pattern "sk-live-secret" --reason "leaked key"
+excellentdb supersede --old build-41#1 --new build-42#1 --reason "updated fix"
+excellentdb compact --ttl-days 90
+```
+
+`forget` and `redact` hide matching data from `search`, `get`, `sql`, `export`, and MCP right away, and record the
+change in a hash-chained lifecycle log (`lifecycle.jsonl`). `supersede` hides the older entry from default search while
+leaving provenance visible to `explain` and `get`. Run `compact` to rewrite shards and log files on disk so forgotten,
+expired, and redacted bytes are physically removed.
 
 ## Large archives
 
@@ -119,7 +161,7 @@ let hits = log.search("retry limit", Mode::Hybrid, 5, None)?;
 
 ## Limits
 
-- Entries can't be edited or deleted one at a time. To remove logs, delete the store's folder.
+- `forget` and `redact` hide data immediately, while raw bytes stay in existing shards until you run `compact`.
 - Every search and write takes turns on one lock, which suits a few agents on one computer.
 - The file format can still change before 1.0.
 

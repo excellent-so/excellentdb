@@ -38,6 +38,15 @@ pub const ASSOC_VERSION: u32 = 2;
 pub const SEM_VECS_VERSION: u32 = 1;
 
 pub const DEFAULT_ASSOC_DIM: usize = 128;
+/// Levy-Goldberg-Dagan singular-value exponent (`|lambda|^p`) for Truncated SVD term vectors.
+/// `p = 0.25` dampens dominant corpus/template eigenvalues relative to `p = 0.50` while
+/// preserving spectral ranking across topic dimensions.
+const ASSOC_SVD_SINGULAR_POWER: f64 = 0.25;
+/// Mu & Viswanath "All-but-the-Top" postprocessing: remove the mean and top `D = 2`
+/// principal components from L2-normalized term vectors before final quantization (`eff_dim >= 8`).
+const ASSOC_ABTT_TOP_PCS: usize = 2;
+const ASSOC_ABTT_MIN_DIM: usize = 8;
+const ASSOC_ABTT_MIN_VOCAB: usize = 24;
 pub const DEFAULT_ASSOC_MAX_VOCAB: usize = 16_384;
 /// Default upper bound on Pass-1 DF map entries (~36 MiB peak RAM even on 1M+ sessions).
 pub const DEFAULT_DF_MAP_MAX_ENTRIES: usize = 500_000;
@@ -564,7 +573,7 @@ impl AssocModel {
         for &x in &self.vecs_i8 {
             raw.push(x as u8);
         }
-        let comp = codec::compress(&raw, 3)?;
+        let comp = codec::compress(&raw, 9)?;
         let mut out = Vec::with_capacity(12 + comp.len());
         out.extend_from_slice(MAGIC_ASSOC);
         out.extend_from_slice(&ASSOC_VERSION.to_le_bytes());
@@ -732,7 +741,7 @@ pub fn encode_sem_vectors(data: &SemVectorsData) -> Result<Vec<u8>> {
     for &v in &data.vecs_i8 {
         raw.push(v as u8);
     }
-    let comp = codec::compress(&raw, 3)?;
+    let comp = codec::compress(&raw, 9)?;
     let mut out = Vec::with_capacity(12 + comp.len());
     out.extend_from_slice(MAGIC_SEM_VECS);
     out.extend_from_slice(&SEM_VECS_VERSION.to_le_bytes());
@@ -1377,10 +1386,10 @@ fn compute_truncated_svd(
     });
     order.truncate(dim);
 
-    // Levy-Goldberg-Dagan p = 0.5 singular-value weighting: E = Q * W_d * diag(|lambda|^0.5).
+    // Levy-Goldberg-Dagan p = 0.25 singular-value weighting: E = Q * W_d * diag(|lambda|^0.25).
     let mut w_scaled = vec![0.0f32; k * dim];
     for (out_c, &eig_idx) in order.iter().enumerate() {
-        let lam = evals[eig_idx].abs().sqrt();
+        let lam = evals[eig_idx].abs().powf(ASSOC_SVD_SINGULAR_POWER);
         for r in 0..k {
             w_scaled[r * dim + out_c] = (evecs[r * k + eig_idx] * lam) as f32;
         }
@@ -1873,11 +1882,93 @@ fn finish_assoc_from_rows(
         AssocMethod::TruncatedSvd => compute_truncated_svd(&m_sym, eff_dim, cfg.seed, use_parallel),
     };
 
-    let mut vecs_i8 = vec![0i8; v_len * eff_dim];
-    let mut scales = vec![0.0f32; v_len];
+    // All-but-the-Top (Mu & Viswanath) isotropy postprocessing on unit term vectors:
+    // center by the corpus mean vector and project out the top `ASSOC_ABTT_TOP_PCS`
+    // principal components so dominant frequency/template axes do not distort cosines.
+    let mut post_rows: Vec<Vec<f32>> = Vec::with_capacity(v_len);
+    let mut nonzero_cnt = 0usize;
+    let mut mean = vec![0.0f64; eff_dim];
     for i in 0..v_len {
         let mut row = dense[i * eff_dim..(i + 1) * eff_dim].to_vec();
         if l2_normalize_slice(&mut row) > 1e-12 {
+            nonzero_cnt += 1;
+            for c in 0..eff_dim {
+                mean[c] += row[c] as f64;
+            }
+            post_rows.push(row);
+        } else {
+            post_rows.push(Vec::new());
+        }
+    }
+    if ASSOC_ABTT_TOP_PCS > 0
+        && matches!(cfg.method, AssocMethod::TruncatedSvd)
+        && eff_dim >= ASSOC_ABTT_MIN_DIM
+        && nonzero_cnt >= ASSOC_ABTT_MIN_VOCAB
+        && eff_dim > ASSOC_ABTT_TOP_PCS
+    {
+        let inv_n = 1.0 / (nonzero_cnt as f64);
+        for m in &mut mean {
+            *m *= inv_n;
+        }
+        for row in &mut post_rows {
+            if !row.is_empty() {
+                for c in 0..eff_dim {
+                    row[c] -= mean[c] as f32;
+                }
+            }
+        }
+        let mut cov = vec![0.0f64; eff_dim * eff_dim];
+        for row in &post_rows {
+            if row.is_empty() {
+                continue;
+            }
+            for r in 0..eff_dim {
+                let xr = row[r] as f64;
+                let base = r * eff_dim;
+                for c in r..eff_dim {
+                    cov[base + c] += xr * (row[c] as f64);
+                }
+            }
+        }
+        for r in 0..eff_dim {
+            for c in (r + 1)..eff_dim {
+                cov[c * eff_dim + r] = cov[r * eff_dim + c];
+            }
+        }
+        let (evals, evecs) = jacobi_symmetric_eigen(cov, eff_dim);
+        let mut order: Vec<usize> = (0..eff_dim).collect();
+        order.sort_unstable_by(|&a, &b| evals[b].total_cmp(&evals[a]).then_with(|| a.cmp(&b)));
+        let top_d = ASSOC_ABTT_TOP_PCS.min(eff_dim - 1);
+        let mut pcs: Vec<Vec<f32>> = Vec::with_capacity(top_d);
+        for &ei in order.iter().take(top_d) {
+            let mut pc = vec![0.0f32; eff_dim];
+            for r in 0..eff_dim {
+                pc[r] = evecs[r * eff_dim + ei] as f32;
+            }
+            if l2_normalize_slice(&mut pc) > 1e-12 {
+                pcs.push(pc);
+            }
+        }
+        for row in &mut post_rows {
+            if row.is_empty() {
+                continue;
+            }
+            for pc in &pcs {
+                let mut dot = 0.0f32;
+                for c in 0..eff_dim {
+                    dot += row[c] * pc[c];
+                }
+                for c in 0..eff_dim {
+                    row[c] -= dot * pc[c];
+                }
+            }
+        }
+    }
+
+    let mut vecs_i8 = vec![0i8; v_len * eff_dim];
+    let mut scales = vec![0.0f32; v_len];
+    for (i, mut row) in post_rows.into_iter().enumerate() {
+        if !row.is_empty() && l2_normalize_slice(&mut row) > 1e-12 {
             let sc = quantize_i8(&row, &mut vecs_i8[i * eff_dim..(i + 1) * eff_dim]);
             scales[i] = sc;
         }
@@ -2070,6 +2161,66 @@ mod tests {
                 "parallel and serial {method:?} assoc.bin must be byte-identical"
             );
         }
+    }
+
+    #[test]
+    fn abtt_and_sublinear_svd_preserve_cluster_separation_and_isotropy() {
+        let mut docs: Vec<Vec<Vec<String>>> = Vec::new();
+        for i in 0..64 {
+            let group = i % 4;
+            let mut toks: Vec<String> = match group {
+                0 => vec!["memory", "rss", "heap", "allocator", "slab", "oom", "gc"],
+                1 => vec!["oauth", "jwt", "pkce", "token", "refresh", "cookie", "login"],
+                2 => vec!["sqlite", "fts", "bm25", "posting", "varint", "delta", "wal"],
+                _ => vec!["stripe", "invoice", "billing", "webhook", "payout", "refund", "plan"],
+            }
+            .into_iter()
+            .map(String::from)
+            .collect();
+            // Inject shared corpus-wide template words that appear across clusters.
+            toks.push("workspace".to_string());
+            toks.push("status".to_string());
+            toks.push(format!("tag_{}", i % 8));
+            docs.push(vec![toks]);
+        }
+        let cfg = AssocBuildConfig {
+            dim: 16,
+            max_vocab: 256,
+            window: 8,
+            min_df: 2,
+            max_df_pct: 95,
+            shift_k: 1.0,
+            context_alpha: 0.75,
+            doc_cooc_weight: 0.35,
+            method: AssocMethod::TruncatedSvd,
+            seed: 0x1463_0021,
+            max_df_map_entries: DEFAULT_DF_MAP_MAX_ENTRIES,
+        };
+        let model = build_assoc_from_doc_steps(&docs, cfg);
+        let exp = model.expand_query(&[("memory", 1.5), ("rss", 1.5)], 5, 0.1, 0.7);
+        let names: Vec<&str> = exp.iter().map(|x| x.0.as_str()).collect();
+        assert!(
+            names.iter().any(|&w| matches!(w, "heap" | "allocator" | "slab" | "oom" | "gc")),
+            "expected memory-cluster neighbor under ABTT+p=0.25, got {names:?}"
+        );
+        assert!(
+            !names.iter().any(|&w| matches!(w, "stripe" | "invoice" | "oauth" | "jwt")),
+            "unrelated cluster leaked into memory expansion: {names:?}"
+        );
+        // Verify mean vector norm of postprocessed unit vectors is well-centered (< 0.35).
+        let mut mean = vec![0.0f32; model.dim];
+        let mut cnt = 0usize;
+        for vid in 0..model.vocab.len() {
+            let (v, sc) = model.term_vec_i8(vid);
+            if sc > 0.0 {
+                cnt += 1;
+                for c in 0..model.dim {
+                    mean[c] += (v[c] as f32) * sc;
+                }
+            }
+        }
+        let mean_norm = mean.iter().map(|&x| (x / cnt.max(1) as f32).powi(2)).sum::<f32>().sqrt();
+        assert!(mean_norm < 0.35, "ABTT term vectors should be well-centered, mean_norm={mean_norm}");
     }
 
     #[test]

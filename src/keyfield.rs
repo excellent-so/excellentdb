@@ -73,7 +73,11 @@ fn select_step_indices(trace: &Trace, max_steps: usize) -> Vec<usize> {
         .steps
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.role != "system" && !s.text.is_empty())
+        .filter(|(_, s)| {
+            !s.text.is_empty()
+                && (s.role != "system"
+                    || crate::ingest::is_operational_system_prose_step(&s.role, &s.text))
+        })
         .map(|(i, _)| i)
         .collect();
     let n = non_sys.len();
@@ -508,6 +512,24 @@ pub fn extract_session_key_terms(
             for t in fb.into_iter().take(TITLE_MAX_TOKS) {
                 emit_with_parts(&t, 2, &mut seen, &mut out);
             }
+            found_title = true;
+        }
+    }
+    if !found_title {
+        for step in &trace.steps {
+            if crate::ingest::is_operational_system_task_step(&step.role, &step.text) {
+                let cleaned = crate::ingest::strip_system_message_labels(&step.text);
+                let mut added = 0usize;
+                tokenize_primary(&cleaned, |tok| {
+                    if added < TITLE_MAX_TOKS {
+                        emit_with_parts(tok, 2, &mut seen, &mut out);
+                        added += 1;
+                    }
+                });
+                if added > 0 {
+                    break;
+                }
+            }
         }
     }
 
@@ -656,7 +678,12 @@ pub fn extract_session_key_terms(
     // 7. Final status words from the last 2 non-user, non-system steps (preferring assistant).
     let mut tail_checked = 0usize;
     for step in trace.steps.iter().rev() {
-        if step.role == "user" || step.role == "system" || step.text.is_empty() {
+        if step.role == "user"
+            || step.text.is_empty()
+            || (step.role == "system"
+                && (!crate::ingest::is_operational_system_prose_step(&step.role, &step.text)
+                    || crate::ingest::is_operational_system_task_step(&step.role, &step.text)))
+        {
             continue;
         }
         tail_checked += 1;
